@@ -98,6 +98,14 @@ const REMEMBERED_REQUESTS = 100
  */
 const LOCK_WAIT_MS = 10_000
 
+/**
+ * dsh-atomic-write 0.3 起，等锁超时抛的 FileLockError 带这个 code（0.2 时锁超时抛不带 code 的 Error）。
+ * 这是 dsh 的错误码，不是 PromptX 的，所以不放进 src/shared/。
+ * 按字符串比较，不 import FileLockError 做 instanceof：dsh profile 里可能装着另一份 dsh-atomic-write，
+ * 跨副本的 instanceof 不成立；这样也省掉一个运行时值导入。
+ */
+const FILE_LOCK_TIMEOUT = 'FILE_LOCK_TIMEOUT'
+
 /** 替代名字最多试多少个。 */
 const MAX_ALTERNATIVES = 10_000
 
@@ -1078,7 +1086,7 @@ export class LibraryService implements LibraryApi {
         return await operation()
       }, { waitMs: this.#recordLockWaitMs })
     } catch (error) {
-      if (!progress.started) throw new PromptxError('promptx/trash/record-failed', errnoCode(error) === undefined ? 'lock-timeout' : systemErrorDetail(error))
+      if (!progress.started) throw new PromptxError('promptx/trash/record-failed', errnoCode(error) === FILE_LOCK_TIMEOUT ? 'lock-timeout' : systemErrorDetail(error))
       throw error
     }
   }

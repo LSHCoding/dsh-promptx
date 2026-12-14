@@ -141,6 +141,22 @@ describe('trash record lock outside the library (review SEC-03)', () => {
     expect(await readFile(lockFile, 'utf8')).toBe(`${process.pid}\n`)
   })
 
+  it('does not leak the dsh-atomic-write error code or the lock path in the lock-timeout detail', async () => {
+    const root = await temp.make()
+    await writeTree(root, { 'a.md': PROMPT })
+    await mkdir(join(root, '_trash'))
+    const lockDir = testLockDir()
+    await mkdir(lockDir, { recursive: true })
+    const lockFile = await lockFileOf(lockDir, root)
+    await writeFile(lockFile, `${process.pid}\n`)
+    const service = makeService(root, {}, { recordLockWaitMs: 100 })
+    const error = await service.delete('a.md').then(() => undefined, (caught: unknown) => caught)
+    expect(error).toMatchObject({ code: 'promptx/trash/record-failed', detail: 'lock-timeout' })
+    const detail = (error as { detail: string }).detail
+    expect(detail).not.toContain('FILE_LOCK_TIMEOUT')
+    expect(detail).not.toContain(lockFile)
+  })
+
   it('reports a lock directory that cannot be created as record-failed with the system error, and changes nothing', async () => {
     const root = await temp.make()
     const elsewhere = await temp.make()

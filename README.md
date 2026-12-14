@@ -16,7 +16,7 @@ PromptX is a [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)
 
 ## Requirements
 
-- DeepSeek Harness 0.2.2-rc.1 or a later 0.2.x release (desktop app or `dsh web`).
+- DeepSeek Harness 0.3.0-rc.1 or a later 0.3.x release (desktop app or `dsh web`). PromptX 0.1.8 is the last version for DeepSeek Harness 0.2.x.
 - macOS 13 or later (Apple silicon or Intel). Windows 10/11 and Linux are previews.
 - Network access on first run: the companion window runs on Electron 44.10.2 (about 125–160 MB), which PromptX downloads once into the dsh data directory and verifies against SHA-256 checksums shipped with the plugin. The download uses a mirror in mainland China first and falls back to GitHub; you can choose the source in PromptX settings or on the plugin page in dsh.
 
@@ -102,7 +102,7 @@ Removing the plugin keeps your library and draft. To reclaim disk space, delete 
 
 ## Development
 
-Use Node.js >=24.9.0 and the pnpm version declared in `package.json`.
+Use Node.js ^24.22.3 or >=26.13.1 (the same range as DeepSeek Harness 0.3) and the pnpm version declared in `package.json`.
 
 ```bash
 pnpm install --frozen-lockfile
@@ -114,7 +114,7 @@ pnpm smoke       # builds, downloads Electron, starts the companion and checks t
 
 To try a local checkout, run `pnpm build`, then enter the checkout's absolute path in dsh's **Add plugin** dialog. For development, use a dedicated dsh profile such as `promptx-dev`. Restart that dsh instance after rebuilding Host or companion code.
 
-`pnpm pack` runs the build and produces `dsh-promptx-0.1.8.tgz` from this checkout. Check the built package in an isolated temporary dsh profile with the following command. The script uses dsh 0.2.2-rc.1 and removes its temporary profile on exit. Add `--keep` to retain it for diagnosis.
+`pnpm pack` runs the build and produces `dsh-promptx-0.1.8.tgz` from this checkout. Check the built package in an isolated temporary dsh profile with the following command. The script uses dsh 0.3.0-rc.1 and removes its temporary profile on exit. Add `--keep` to retain it for diagnosis.
 
 ```bash
 node scripts/e2e-local.mjs --package /absolute/path/to/dsh-promptx-0.1.8.tgz

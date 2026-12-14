@@ -15,7 +15,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
-const DSH = '@deepseek-ai/dsh@0.2.2-rc.1'
+const DSH = '@deepseek-ai/dsh@0.3.0-rc.1'
 const PROFILE = 'promptx-dev'
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const { values } = parseArgs({

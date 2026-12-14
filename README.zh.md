@@ -16,7 +16,7 @@ PromptX 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)�
 
 ## 运行环境
 
-- DeepSeek Harness 0.2.2-rc.1 或之后的 0.2.x（桌面版或 `dsh web`）。
+- DeepSeek Harness 0.3.0-rc.1 或之后的 0.3.x（桌面版或 `dsh web`）。DeepSeek Harness 0.2.x 请使用 PromptX 0.1.8。
 - macOS 13 及以上（Apple 芯片或 Intel）。Windows 10/11、Linux 为预览。
 - 第一次运行需要联网：小窗基于 Electron 44.10.2（约 125–160 MB），PromptX 把它下载到 dsh 数据目录，按随插件发布的 SHA-256 校验。默认先用国内镜像，失败时换 GitHub；在 PromptX 设置或 dsh 的插件页里可以指定下载源。
 
@@ -102,7 +102,7 @@ dsh plugin --profile <你的-profile> remove dsh-promptx
 
 ## 开发
 
-使用 Node.js >=24.9.0，以及 `package.json` 声明的 pnpm 版本。
+使用 Node.js ^24.22.3 或 >=26.13.1（与 DeepSeek Harness 0.3 的要求相同），以及 `package.json` 声明的 pnpm 版本。
 
 ```bash
 pnpm install --frozen-lockfile
@@ -114,7 +114,7 @@ pnpm smoke       # 构建、下载 Electron、启动小窗并检查握手
 
 试用本地代码时，运行 `pnpm build`，再在 dsh 的「添加插件」对话框填写仓库的绝对路径。开发时使用 `promptx-dev` 这样的专用 profile。重新构建 Host 或小程序代码后，重启对应的 dsh 实例。
 
-在当前版本的源码目录执行 `pnpm pack`，会构建并生成 `dsh-promptx-0.1.8.tgz`。可以用下面的命令在独立的临时 dsh profile 中检查安装包。脚本使用 dsh 0.2.2-rc.1，结束后会清理临时 profile。加上 `--keep` 可以保留现场用于排查。
+在当前版本的源码目录执行 `pnpm pack`，会构建并生成 `dsh-promptx-0.1.8.tgz`。可以用下面的命令在独立的临时 dsh profile 中检查安装包。脚本使用 dsh 0.3.0-rc.1，结束后会清理临时 profile。加上 `--keep` 可以保留现场用于排查。
 
 ```bash
 node scripts/e2e-local.mjs --package /安装包的/绝对路径/dsh-promptx-0.1.8.tgz
