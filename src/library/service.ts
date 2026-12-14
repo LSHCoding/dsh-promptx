@@ -106,6 +106,12 @@ const LOCK_WAIT_MS = 10_000
  */
 const FILE_LOCK_TIMEOUT = 'FILE_LOCK_TIMEOUT'
 
+/**
+ * 库写入锁（titles 锁，见 #withLibraryWriteLock）等不到时 detail 用的原因代码，界面换成「另一个 dsh 正在写入这个库」。
+ * 回收站记录锁另有 lock-timeout（见 #withRecordLock）。
+ */
+const LIBRARY_LOCK_TIMEOUT = 'library-lock-timeout'
+
 /** 替代名字最多试多少个。 */
 const MAX_ALTERNATIVES = 10_000
 
@@ -121,6 +127,7 @@ export interface LibraryInternals {
   hooks?: LibraryHooks
   platform?: NodeJS.Platform
   recordLockWaitMs?: number
+  writeLockWaitMs?: number
 }
 
 interface OkRoot {
@@ -150,10 +157,15 @@ type RestoreParams = Parameters<LibraryApi['trashRestore']>[0]
 
 // ───────────────────────────── 小工具 ─────────────────────────────
 
-/** 业务错误原样传出；其他异常归到 code，说明只取系统错误码和描述（不带路径）。 */
+/**
+ * 业务错误原样传出；其他异常归到 code，说明只取系统错误码和描述（不带路径）。
+ * 等锁超时（dsh-atomic-write 的 FILE_LOCK_TIMEOUT）到这里只可能来自库写入锁：回收站记录锁在 #withRecordLock 里
+ * 已经换成了 PromptxError，不会以原始异常走到这里。说明换成 library-lock-timeout，界面才能说成一句话，
+ * 不然只会显示「写入文件失败（FILE_LOCK_TIMEOUT）」。
+ */
 function asPromptxError(error: unknown, code: ErrorCode, detail?: string): PromptxError {
   if (error instanceof PromptxError) return error
-  return new PromptxError(code, detail ?? systemErrorDetail(error))
+  return new PromptxError(code, detail ?? (errnoCode(error) === FILE_LOCK_TIMEOUT ? LIBRARY_LOCK_TIMEOUT : systemErrorDetail(error)))
 }
 
 /** 位置检查返回的错误放进 promptx/library/unavailable 的说明里。 */
@@ -297,6 +309,7 @@ export class LibraryService implements LibraryApi {
   readonly #hooks: LibraryHooks
   readonly #platform: NodeJS.Platform
   readonly #recordLockWaitMs: number
+  readonly #writeLockWaitMs: number
   readonly #queue = new KeyedQueue()
   readonly #cache = new IndexCache()
   /** 新建文件的 requestId → 结果，最近 100 个。 */
@@ -310,6 +323,7 @@ export class LibraryService implements LibraryApi {
     this.#hooks = internals.hooks ?? {}
     this.#platform = internals.platform ?? process.platform
     this.#recordLockWaitMs = internals.recordLockWaitMs ?? LOCK_WAIT_MS
+    this.#writeLockWaitMs = internals.writeLockWaitMs ?? LOCK_WAIT_MS
   }
 
   // ───────────── 读 ─────────────
@@ -407,7 +421,7 @@ export class LibraryService implements LibraryApi {
     const lockDir = this.#options.lockDir
     await mkdir(lockDir, { recursive: true })
     const key = sha256Hex(Buffer.from(foldPath(root.real, this.#platform), 'utf8')).slice(0, 16)
-    return await withFileLock(join(lockDir, `titles-${key}`), operation, { waitMs: LOCK_WAIT_MS })
+    return await withFileLock(join(lockDir, `titles-${key}`), operation, { waitMs: this.#writeLockWaitMs })
   }
 
   // ───────────── 保存 ─────────────

@@ -250,6 +250,12 @@ describe('插件写在 detail 里的原因代码（审查 CR-04）', () => {
 
   it('回收站锁、配置页地址、文件无法打开的原因代码，以及文件过大的系统错误', () => {
     expect(errorReason('zh', { code: 'promptx/trash/record-failed', detail: 'lock-timeout' })).toBe('回收站记录被锁住了，请稍后再试')
+    // 库写入锁等不到（dsh-atomic-write 0.3 的 FILE_LOCK_TIMEOUT），不再显示原样机器码
+    expect(errorReason('zh', { code: 'promptx/library/write-failed', detail: 'library-lock-timeout' })).toBe('另一个 dsh 正在写入这个库，请稍后再试')
+    expect(describeError('zh', { code: 'promptx/library/move-failed', detail: 'library-lock-timeout' }))
+      .toBe('移动文件失败（另一个 dsh 正在写入这个库，请稍后再试）')
+    expect(describeError('en', { code: 'promptx/library/write-failed', detail: 'library-lock-timeout' }))
+      .toBe('Couldn\'t write the file (another dsh is writing to this library; try again later)')
     expect(errorReason('zh', { code: 'promptx/settings/unavailable', detail: 'unsupported url' })).toBe('插件给出的配置页地址无法交给系统打开')
     expect(errorReason('zh', { code: 'promptx/library/unreadable', detail: 'too-large' })).toBe('文件超过 2 MiB，无法打开')
     expect(errorReason('zh', { code: 'promptx/library/unreadable', detail: 'not-utf8' })).toBe('文件不是 UTF-8 编码，无法打开')
