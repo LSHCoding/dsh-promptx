@@ -37,7 +37,7 @@ import { readToolbarShortcuts } from './shared/window-shortcuts.ts'
 import { type Appearance, type AppearanceLocale, mapLocaleTag, resolveAppearance, resolveInstructionLocale } from './web/appearance.ts'
 import { checkLibraryRoot, createConfigUpdater, type LocationContext } from './web/config-update.ts'
 import { attachCompanionHandlers } from './host-handlers.ts'
-import { planOpenSettings } from './web/open-settings.ts'
+import { loginEntryUrl, planOpenSettings, type WebEntryUrlLike } from './web/open-settings.ts'
 import { isE2eEnabled, registerRoutes, type FetchRegistry } from './web/routes.ts'
 import { StatusStore } from './web/status-store.ts'
 
@@ -45,9 +45,7 @@ import { StatusStore } from './web/status-store.ts'
 interface WebAppLike {
   getAdvertisedUrl(): string
 }
-interface ConnectionLike extends FetchRegistry {
-  authenticatedUrl(baseUrl: string): string
-}
+type ConnectionLike = FetchRegistry
 interface SettingsLike {
   configure(presentation: { auto?: boolean }, owner?: unknown): () => void
   describe(): ReadonlyArray<{ ns: string; value: unknown }>
@@ -92,7 +90,6 @@ export function startPromptxHost(ctx: Context, config: ConfigRefs): void {
   const mode: CompanionMode = e2e ? 'e2e' : 'normal'
 
   let settings: SettingsLike | undefined
-  let connection: ConnectionLike | undefined
   let reportedLocale: string | null = null
   let appearance: Appearance = { locale: null, theme: 'system' }
   /** 小程序上报的界面语言（dsh 没有语言偏好时它跟随系统语言）。 */
@@ -219,9 +216,18 @@ export function startPromptxHost(ctx: Context, config: ConfigRefs): void {
     desktop,
     webUrl: () => {
       const webApp = (optional(ctx, 'webApp') as WebAppLike | undefined)
-      if (webApp === undefined || connection === undefined) return null
+      const webServer = optional(ctx, 'webServer')
+      if (webApp === undefined || webServer === undefined) return null
+      // dsh 0.2.2-rc.2 起 Connection 去掉了带口令地址的方法，带口令的地址由 dsh-host-authentication-token 在
+      // webServer 的 'webserver/entry-url' 事件里推入条目（dsh-host-webserver 0.3.0-rc.1 声明）。
+      // 这个事件没有随 PromptX 依赖的类型包导出，ctx.emit 的类型表里没有，所以和 'loader/volatile-update' 一样强转调用。
+      // 第一个参数 webServer 是 cordis emit 的 thisArg，等同官方 web-app 的 ctx.emit(ctx.webServer, 'webserver/entry-url', ...)。
+      // ctx.emit 是绑定到事件服务的函数，不能用 emit.call(webServer, ...) 传 thisArg：那样 webServer 会被丢掉。
       // 带口令的地址只交给小程序用系统打开，不写日志、不落盘（design-spec 4.8）。
-      return connection.authenticatedUrl(webApp.getAdvertisedUrl())
+      return loginEntryUrl((baseUrl, entries) => {
+        ;(ctx.emit as unknown as (thisArg: object, name: string, baseUrl: string, entries: WebEntryUrlLike[]) => void)
+          .call(ctx, webServer as object, 'webserver/entry-url', baseUrl, entries)
+      }, webApp.getAdvertisedUrl())
     },
   })
 
@@ -355,7 +361,6 @@ export function startPromptxHost(ctx: Context, config: ConfigRefs): void {
   ctx.inject(['connection'], (child) => {
     const service = (optional(child, 'connection') as ConnectionLike | undefined)
     if (service === undefined) return
-    connection = service
     const disposers = registerRoutes(service, {
       store,
       updateConfig,
@@ -403,7 +408,6 @@ export function startPromptxHost(ctx: Context, config: ConfigRefs): void {
       logger,
     })
     child.effect(() => async () => {
-      connection = undefined
       await Promise.allSettled(disposers.map(dispose => dispose()))
     }, 'promptx: routes')
   })

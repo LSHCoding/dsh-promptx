@@ -9,6 +9,7 @@
 //   rendererError   status 里报的界面崩溃状态
 //   saveText        读回草稿后保存到库的文字（null 表示不保存）
 //   sweep           不为 null 时，最后用它作为内容依次调用库、回收站、优化的各个请求（日志不含内容的检查）
+//   openSettings    为 true 时发一次 host.openSettings，结果记成 `openSettings <JSON>`
 // 每一步往 `<PROMPTX_DATA_DIR>/mock-events.txt` 追加一行 `<pid> <事件>`，测试据此核对。
 // 和真实的小程序一样：stdin 读到结尾就退出，测试结束后不会留下孤儿进程。
 
@@ -133,6 +134,10 @@ async function main() {
     } catch (error) {
       log(`library failed ${JSON.stringify(error?.data ?? error)}`)
     }
+  }
+  if (script.openSettings === true) {
+    const result = await step('host.openSettings', 'host.openSettings', {})
+    log(`openSettings ${JSON.stringify(result)}`)
   }
   if (script.sweep !== null) await sweep(script.sweep)
   log('script done')

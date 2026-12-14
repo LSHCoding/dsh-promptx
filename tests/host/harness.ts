@@ -27,6 +27,8 @@ export interface Script {
   saveText: string | null
   /** 不为 null 时按顺序走一遍库、回收站、优化的各个请求，用它作为内容（tests/host/no-content-logs.spec.ts）。 */
   sweep: string | null
+  /** 为 true 时读回草稿后发一次 host.openSettings，把结果记进事件（tests/host/open-settings.spec.ts）。 */
+  openSettings: boolean
 }
 
 export interface Route {
@@ -95,6 +97,7 @@ export async function setup(script: Partial<Script> = {}, extra?: (ctx: Context)
     rendererError: null,
     saveText: null,
     sweep: null,
+    openSettings: false,
     ...script,
   }
   await writeFile(join(dataDir, 'mock-script.json'), JSON.stringify(full))
@@ -117,7 +120,6 @@ export async function setup(script: Partial<Script> = {}, extra?: (ctx: Context)
         }
       },
     },
-    authenticatedUrl: (url: string) => url,
   })
   extra?.(ctx)
 

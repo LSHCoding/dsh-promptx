@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { DESKTOP_OPEN_URL, planOpenSettings } from '../../src/web/open-settings.ts'
+import { DESKTOP_OPEN_URL, loginEntryUrl, planOpenSettings, type WebEntryUrlLike } from '../../src/web/open-settings.ts'
 import { StatusStore } from '../../src/web/status-store.ts'
 import { manualClock, statusPieces, trapUnexpectedErrors } from './fixtures.ts'
 
@@ -67,5 +67,38 @@ describe('planOpenSettings (F-05, design-spec 4.8)', () => {
     time.advance(5_000)
     expect(planOpenSettings(store, { desktop: false, webUrl: () => 'u', onlineWithinMs: 4_000 })).toEqual({ open: 'u', navigated: false })
     expect(planOpenSettings(store, { desktop: false, webUrl: () => 'u', onlineWithinMs: 6_000 })).toEqual({ open: null, navigated: true })
+  })
+})
+
+describe('loginEntryUrl', () => {
+  const entry = (url: string, open: boolean): WebEntryUrlLike => ({ label: 'dsh web', url, open })
+
+  it('returns the only open entry and passes baseUrl to collect', () => {
+    const collect = vi.fn((_baseUrl: string, entries: WebEntryUrlLike[]) => {
+      entries.push(entry('http://127.0.0.1:1234/?token=secret', true))
+    })
+    expect(loginEntryUrl(collect, 'http://127.0.0.1:1234/')).toBe('http://127.0.0.1:1234/?token=secret')
+    expect(collect).toHaveBeenCalledWith('http://127.0.0.1:1234/', expect.any(Array))
+  })
+
+  it('returns null when no entry is open or none was pushed', () => {
+    expect(loginEntryUrl((_base, entries) => {
+      entries.push(entry('http://a/', false), entry('http://b/', false))
+    }, 'http://x/')).toBeNull()
+    expect(loginEntryUrl(() => {}, 'http://x/')).toBeNull()
+  })
+
+  it('takes the first open entry and skips closed ones', () => {
+    expect(loginEntryUrl((_base, entries) => {
+      entries.push(entry('http://closed/', false), entry('http://first/', true), entry('http://second/', true))
+    }, 'http://x/')).toBe('http://first/')
+  })
+
+  it('lets planOpenSettings turn a throwing collect into open=null', () => {
+    const { store } = storeWithClock()
+    const webUrl = () => loginEntryUrl(() => {
+      throw new AggregateError([new Error('listener failed')])
+    }, 'http://x/')
+    expect(planOpenSettings(store, { desktop: false, webUrl })).toEqual({ open: null, navigated: false })
   })
 })

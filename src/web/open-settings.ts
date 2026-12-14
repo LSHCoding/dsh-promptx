@@ -5,6 +5,8 @@
 // - dsh 桌面版（Host 进程带 ELECTRON_RUN_AS_NODE=1）：`dsh://open`，macOS 上桌面版只认这个完整地址，不能带路由；
 // - 其他情况（dsh web 等）：没有页面在线时打开带口令的 dsh 网页地址，页面加载后从长轮询拿到 navigate（60 秒内有效）；
 //   有页面在线时浏览器窗口带不到前台，返回 null，小程序先提示「已在 dsh 页面打开 PromptX 设置」再隐藏。
+// 带口令的地址由 dsh-host-authentication-token 在 webServer 的 'webserver/entry-url' 事件里提供（dsh 0.2.2-rc.2 起
+// Connection 去掉了带口令地址的方法），取法见 loginEntryUrl。
 // 带口令的地址只经标准输入输出交给小程序，这里不记日志。
 
 import type { StatusStore } from './status-store.ts'
@@ -18,10 +20,31 @@ export const DESKTOP_OPEN_URL = 'dsh://open'
  */
 export const PAGE_ONLINE_WITHIN_MS = 10_000
 
+/** 'webserver/entry-url' 事件的条目，字段取自 dsh-host-webserver 的 WebEntryUrl 声明（只写用到的，不新增依赖）。 */
+export interface WebEntryUrlLike {
+  readonly label: string
+  readonly url: string
+  readonly open: boolean
+}
+
+/**
+ * 从 'webserver/entry-url' 事件里取带口令的 dsh 网页地址：collect 负责触发事件并把条目推进传入的数组，
+ * 返回第一个 open 为 true 的条目的地址，没有就返回 null（和官方 web-app 的取法一致）。
+ * collect 抛出的异常不在这里处理，由 planOpenSettings 兜成 open=null。
+ */
+export function loginEntryUrl(collect: (baseUrl: string, entries: WebEntryUrlLike[]) => void, baseUrl: string): string | null {
+  const entries: WebEntryUrlLike[] = []
+  collect(baseUrl, entries)
+  return entries.find(entry => entry.open)?.url ?? null
+}
+
 export interface OpenSettingsInput {
   /** 是否运行在 dsh 桌面版里（Host 进程的 `process.env.ELECTRON_RUN_AS_NODE === '1'`）。 */
   desktop: boolean
-  /** 带口令的 dsh 网页地址（`connection.authenticatedUrl(webApp.getAdvertisedUrl())`）；取不到时返回 null。只在需要时调用。 */
+  /**
+   * 带口令的 dsh 网页地址，来自 webServer 的 'webserver/entry-url' 事件（见 loginEntryUrl）；取不到时返回 null。只在需要时调用。
+   * 事件监听器的同步异常会被 cordis 聚合后抛出，由 planOpenSettings 的 catch 兜成 open=null。
+   */
   webUrl: () => string | null
   onlineWithinMs?: number | undefined
 }
@@ -38,7 +61,7 @@ export function planOpenSettings(store: StatusStore, input: OpenSettingsInput): 
   try {
     open = input.webUrl()
   } catch {
-    // webApp 或 connection 服务正在重载时可能抛异常；没有地址可开时小程序只隐藏，不应让整个请求失败。
+    // webApp 或 webServer 服务正在重载、或事件监听器抛异常时可能抛出；没有地址可开时小程序只隐藏，不应让整个请求失败。
     open = null
   }
   return { open, navigated }
