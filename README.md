@@ -4,7 +4,7 @@ English | [中文](README.zh.md)
 
 PromptX is a [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (dsh) plugin with a small companion window. Press a global shortcut in any app and a prompt editor floats above it. Write a prompt, reuse one from your Markdown prompt library, or let the model configured in dsh rewrite it. Press ⌘↩ to copy the whole prompt; the window hides and focus returns to the app you were using, ready to paste.
 
-> Latest public release is v0.1.9. macOS is the supported platform. Windows and Linux are previews pending manual verification.
+> [PromptX v0.1.9](https://github.com/LSHCoding/dsh-promptx/releases/tag/v0.1.9) supports DeepSeek Harness 0.3.x. macOS is supported. Windows and Linux are previews pending manual verification.
 
 ## What it does
 
@@ -16,7 +16,7 @@ PromptX is a [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)
 
 ## Requirements
 
-- DeepSeek Harness 0.3.0-rc.1 or a later 0.3.x release (desktop app or `dsh web`). PromptX 0.1.8 is the last version for DeepSeek Harness 0.2.x.
+- DeepSeek Harness 0.3.0-rc.1 or a later 0.3.x release (desktop app or `dsh web`). If you use 0.2.2-rc.1 or a later 0.2.x release, install [`dsh-promptx@0.1.8`](https://github.com/LSHCoding/dsh-promptx/releases/tag/v0.1.8).
 - macOS 13 or later (Apple silicon or Intel). Windows 10/11 and Linux are previews.
 - Network access on first run: the companion window runs on Electron 44.10.2 (about 125–160 MB), which PromptX downloads once into the dsh data directory and verifies against SHA-256 checksums shipped with the plugin. The download uses a mirror in mainland China first and falls back to GitHub; you can choose the source in PromptX settings or on the plugin page in dsh.
 
@@ -41,7 +41,7 @@ Restart that dsh instance after installation. Desktop users can manage their ins
 
 ### Install a release tarball
 
-Download the `dsh-promptx-0.1.9.tgz` attachment from GitHub Releases. In dsh's **Add plugin** dialog, enter the downloaded file's absolute path, install it, and enable PromptX. CLI users can install the same file with the following command. See [GitHub Releases](https://github.com/LSHCoding/dsh-promptx/releases).
+Download `dsh-promptx-0.1.9.tgz` and `SHA256SUMS` from the [v0.1.9 release](https://github.com/LSHCoding/dsh-promptx/releases/tag/v0.1.9). On macOS, run `shasum -a 256 -c SHA256SUMS` in the download folder. Once the checksum matches, enter the tarball's absolute path in dsh's **Add plugin** dialog, install it, and enable PromptX. CLI users can install the same file with the following command.
 
 ```bash
 dsh plugin --profile <your-profile> add /absolute/path/to/dsh-promptx-0.1.9.tgz

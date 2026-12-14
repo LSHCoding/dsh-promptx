@@ -2,10 +2,9 @@
 
 ## 0.1.9 — 2026-12-14
 
-- Support DeepSeek Harness 0.3.0-rc.1 and later 0.3.x releases. DeepSeek Harness 0.2.x is no longer supported; stay on PromptX 0.1.8 there.
-- Show "the trash record is locked; try again later" again when another dsh profile is holding the trash record, instead of the raw `FILE_LOCK_TIMEOUT` code.
-- Explain a save, edit, move, delete, or restore that times out waiting for another dsh profile to finish writing the same library as "another dsh is writing to this library; try again later", instead of showing a raw error code.
-- Open dsh web in the browser again from Open in DeepSeek Harness in the About section of PromptX settings when no dsh page is open.
+- Support DeepSeek Harness 0.3.0-rc.1 and later 0.3.x releases. For 0.2.2-rc.1 and later 0.2.x releases, install `dsh-promptx@0.1.8`.
+- Explain when another dsh profile holds the trash record or is writing to the same library. If saving, editing, moving, deleting, or restoring times out, PromptX now tells you to try again later.
+- Fix **Open in DeepSeek Harness** in **Settings → About** so it opens the browser even when all dsh web tabs are closed.
 - Build the plugin page and the companion window with React 19.3.1, the version DeepSeek Harness 0.3 provides to plugins.
 - Take the companion window's theme variables from DeepSeek Harness 0.3.
 - Building from source needs Node.js ^24.22.3 or >=26.13.1, the same range as DeepSeek Harness 0.3.

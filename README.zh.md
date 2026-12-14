@@ -4,7 +4,7 @@
 
 PromptX 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（dsh）的插件，带一个配套的桌面小窗。在任何应用里按全局快捷键，Prompt 编辑小窗浮在当前应用上方；写 Prompt、从自己的 Markdown Prompt 库里取模板，或者让 dsh 里配置的模型帮忙改写。按 ⌘↩ 复制全文，小窗隐藏，焦点回到刚才的应用，直接粘贴。
 
-> 最新公开版本为 v0.1.9。macOS 正式支持。Windows 和 Linux 为预览，系统交互实机验收待完成。
+> [PromptX v0.1.9](https://github.com/LSHCoding/dsh-promptx/releases/tag/v0.1.9) 适配 DeepSeek Harness 0.3.x。macOS 正式支持。Windows 和 Linux 为预览，系统交互实机验收待完成。
 
 ## 功能
 
@@ -16,7 +16,7 @@ PromptX 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)�
 
 ## 运行环境
 
-- DeepSeek Harness 0.3.0-rc.1 或之后的 0.3.x（桌面版或 `dsh web`）。DeepSeek Harness 0.2.x 请使用 PromptX 0.1.8。
+- DeepSeek Harness 0.3.0-rc.1 或之后的 0.3.x（桌面版或 `dsh web`）。如果仍在使用 0.2.2-rc.1 或之后的 0.2.x，请安装 [`dsh-promptx@0.1.8`](https://github.com/LSHCoding/dsh-promptx/releases/tag/v0.1.8)。
 - macOS 13 及以上（Apple 芯片或 Intel）。Windows 10/11、Linux 为预览。
 - 第一次运行需要联网：小窗基于 Electron 44.10.2（约 125–160 MB），PromptX 把它下载到 dsh 数据目录，按随插件发布的 SHA-256 校验。默认先用国内镜像，失败时换 GitHub；在 PromptX 设置或 dsh 的插件页里可以指定下载源。
 
@@ -41,7 +41,7 @@ dsh plugin --profile <你的-profile> add dsh-promptx@0.1.9
 
 ### 从 Release 安装包安装
 
-从 GitHub Releases 下载名为 `dsh-promptx-0.1.9.tgz` 的附件。在 dsh 的「添加插件」对话框填写下载文件的绝对路径，安装后启用 PromptX。命令行版也可以安装同一个文件。见 [GitHub Releases](https://github.com/LSHCoding/dsh-promptx/releases)。
+从 [v0.1.9 发布页](https://github.com/LSHCoding/dsh-promptx/releases/tag/v0.1.9) 下载 `dsh-promptx-0.1.9.tgz` 和 `SHA256SUMS`。在 macOS 上，进入下载目录，运行 `shasum -a 256 -c SHA256SUMS`。校验通过后，在 dsh 的「添加插件」对话框填写安装包的绝对路径，安装后启用 PromptX。命令行版也可以安装同一个文件。
 
 ```bash
 dsh plugin --profile <你的-profile> add /安装包的/绝对路径/dsh-promptx-0.1.9.tgz
