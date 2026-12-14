@@ -21,7 +21,7 @@ export interface AppearanceInput {
   reportedLocale: string | null
 }
 
-/** dsh-client-locale 的命名空间和字段（0.2.2-rc.1 的 LOCALE_SETTINGS_NAMESPACE、LOCALE_PREFERENCE_FIELD）。 */
+/** dsh-client-locale 的命名空间和字段（0.3.0-rc.1 的 LOCALE_SETTINGS_NAMESPACE、LOCALE_PREFERENCE_FIELD）。 */
 const LOCALE_NAMESPACE = 'locale'
 /** dsh-client-ui-theme 的命名空间（THEME_SETTINGS_NAMESPACE）。 */
 const THEME_NAMESPACE = 'ui-theme'

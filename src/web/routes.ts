@@ -30,7 +30,7 @@ export const ROUTE_PATHS = {
 
 export type FetchMethod = 'GET' | 'HEAD' | 'POST'
 
-/** dsh-client-connection 的 ConnectionFetchRoute（0.2.2-rc.1）里用到的部分。 */
+/** dsh-client-connection 的 ConnectionFetchRoute（0.3.0-rc.1）里用到的部分。 */
 export interface FetchRoute {
   path: string
   methods: readonly FetchMethod[]

@@ -1,6 +1,6 @@
 // PromptX 的 Client 半边（design-spec 2、4.3、4.4、4.7、4.8）：
 // - 在 dsh 插件页 PromptX 的详情里挂配置页：keyed slot `plugins.bundle.config`，键是 npm 包名 `dsh-promptx`，
-//   页面只会以 `{ view: 'page' }` 渲染它（0.2.2-rc.1 不按 Config 自动生成表单，Host 用 settings.configure({ auto: false }) 声明自带页面）；
+//   页面只会以 `{ view: 'page' }` 渲染它（dsh 默认按 Config 自动生成表单，Host 用 settings.configure({ auto: false }) 声明自带页面）；
 // - 每个打开的 dsh 页面常驻一个长轮询循环：配置页的状态从这里来；小窗的「设置」、菜单栏的「设置…」由 Host 记成 navigate 请求，
 //   页面在这里切到插件页（dsh 网页没有 URL 路由，只能由页面里的 Client 切过去）；
 // - 把页面当前生效的界面语言和可见性报给 Host：dsh 没有语言偏好时界面跟随浏览器，Host 看不到（独立审查 COV-11）；
@@ -35,7 +35,7 @@ const CONFIG_SLOT = 'plugins.bundle.config'
 
 /**
  * dsh 的 slot 服务（`@deepseek-ai/dsh-client-ui-renderer/client` 的 SlotRegistry）里本插件用到的两个方法。
- * 那个包不是本仓库的开发依赖（不随意加依赖），签名按本机安装的 dsh 0.2.2-rc.1 的 `lib/types/client/registry.d.ts` 写：
+ * 那个包不是本仓库的开发依赖（不随意加依赖），签名按本机安装的 dsh 0.3.0-rc.1 的 `lib/types/client/registry.d.ts` 写：
  * register 直接沿用 ui-slots 的官方类型；inject 在 slot 每次被声明时运行回调，回调返回的清理函数在 slot 收起或插件卸载时执行。
  * 两个都必须以 `ctx.slots.xxx()` 的方式调用：SlotRegistry 靠调用时的 this 把注册记到调用方插件的生命周期上。
  */
