@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.9 — 2026-12-14
+
+- Support DeepSeek Harness 0.3.0-rc.1 and later 0.3.x releases. DeepSeek Harness 0.2.x is no longer supported; stay on PromptX 0.1.8 there.
+- Show "the trash record is locked; try again later" again when another dsh profile is holding the trash record, instead of the raw `FILE_LOCK_TIMEOUT` code.
+- Open dsh web in the browser again from Open in DeepSeek Harness in the About section of PromptX settings when no dsh page is open.
+- Build the plugin page and the companion window with React 19.3.1, the version DeepSeek Harness 0.3 provides to plugins.
+- Take the companion window's theme variables from DeepSeek Harness 0.3.
+- Building from source needs Node.js ^24.22.3 or >=26.13.1, the same range as DeepSeek Harness 0.3.
+
 ## 0.1.8 — 2026-11-26
 
 - Highlight Markdown source in the main Prompt editor for light and dark themes. Headings, list markers, and links are blue; bold text and custom tags such as `<context>` are violet, with tags shown as soft chips. Markdown punctuation is dimmed but stays visible, inline code and code blocks get a subtle background, and blockquotes get a side rule. Copying returns the original text.
