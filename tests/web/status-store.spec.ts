@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { NAVIGATE_TTL_MS, StatusStore } from '../../src/web/status-store.ts'
+import { DEFAULT_POLL_TIMEOUT_MS, NAVIGATE_TTL_MS, StatusStore } from '../../src/web/status-store.ts'
 import type { PanelStatus } from '../../src/shared/types.ts'
 import { manualClock as clock, statusPieces as pieces, trapUnexpectedErrors } from './fixtures.ts'
 
@@ -73,7 +73,7 @@ describe('StatusStore: long poll', () => {
     const waiting = store.waitForChange(since).then((status) => {
       answered = status
     })
-    await vi.advanceTimersByTimeAsync(10_000)
+    await vi.advanceTimersByTimeAsync(DEFAULT_POLL_TIMEOUT_MS - 1)
     expect(answered).toBeUndefined()
     store.patch({ companion: { state: 'running' } })
     await waiting
@@ -103,6 +103,11 @@ describe('StatusStore: long poll', () => {
     await waiting
     expect(answered?.seq).toBe(since)
     expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('keeps the default poll within the 10 s dsh desktop allows for open requests during an update', () => {
+    // 桌面版安装更新前要等所有进行中的请求结束，最多等 10 秒；挂得更久，开着插件时更新就会失败（见 DEFAULT_POLL_TIMEOUT_MS 的注释）。
+    expect(DEFAULT_POLL_TIMEOUT_MS).toBeLessThanOrEqual(5_000)
   })
 
   it('answers right away when the request is aborted, removing the timer and the listener', async () => {

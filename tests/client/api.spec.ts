@@ -372,8 +372,8 @@ describe('createStatusLoop：长轮询循环', () => {
     expect(calls).toHaveLength(2)
     await vi.advanceTimersByTimeAsync(1)
     expect(calls).toHaveLength(3)
-    // 正常的超时回复（挂了 25 秒、序号没变）：立即重新挂上。
-    await vi.advanceTimersByTimeAsync(25_000)
+    // 正常的超时回复（挂了 5 秒、序号没变）：立即重新挂上。
+    await vi.advanceTimersByTimeAsync(5_000)
     calls[2]!.reply.resolve(makeStatus({ seq: 4 }))
     await vi.advanceTimersByTimeAsync(0)
     expect(calls).toHaveLength(4)

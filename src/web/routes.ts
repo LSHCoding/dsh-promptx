@@ -83,7 +83,7 @@ export interface RouteDeps {
    * 不提供时 /e2e 路由根本不注册（审查 S10）。
    */
   e2e?: ((command: E2eCommand) => Promise<E2eResult>) | undefined
-  /** 长轮询的等待时长，测试时调小。默认 25 秒。 */
+  /** 长轮询的等待时长，测试时调小。默认 5 秒（DEFAULT_POLL_TIMEOUT_MS，为什么是 5 秒见那里）。 */
   pollTimeoutMs?: number | undefined
   logger?: Pick<HostLogger, 'warn'> | undefined
 }

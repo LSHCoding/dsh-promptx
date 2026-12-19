@@ -2,7 +2,7 @@
 //
 // - 请求一律用相对路径 `api/dsh-promptx/...`：dsh 自己的 RPC 客户端也是相对页面地址发请求，dsh 用 `--public-url`
 //   挂在路径前缀下时同样能用；桌面版 `dsh-app://` 页面会把这些请求转发给 Host。鉴权靠 dsh 的 cookie。
-// - Host 往页面推送用长轮询：`GET status?since=<seq>`，状态有变化或 25 秒后返回。SSE 在桌面版的转发器上能不能保持长连接
+// - Host 往页面推送用长轮询：`GET status?since=<seq>`，状态有变化或 5 秒后返回（Host 的 DEFAULT_POLL_TIMEOUT_MS，为什么是 5 秒见那里）。SSE 在桌面版的转发器上能不能保持长连接
 //   没有验证过，所以不用。
 // - 配置页和「打开配置页」的导航共用同一个循环，状态只有一份。
 // - Host 的回复是跨进程边界来的数据，先检查形状再用。Host 和 Client 随同一个包发布，形状不对就按出错处理，不猜。
@@ -32,13 +32,13 @@ export const NAVIGATE_MAX_AGE_MS = 60_000
 export const POLL_BACKOFF_MS: readonly number[] = [1_000, 5_000]
 
 /**
- * 单次长轮询的兜底超时。Host 最多挂 25 秒就回复；40 秒还没有回复，说明连接卡在中间某处（代理、电脑睡眠后唤醒），
+ * 单次长轮询的兜底超时。Host 最多挂 5 秒就回复；40 秒还没有回复，说明连接卡在中间某处（代理、电脑睡眠后唤醒），
  * 主动断开重连，不然页面上的状态会一直停在旧值。
  */
 export const POLL_GUARD_MS = 40_000
 
 /**
- * 序号没变却很快就回来的轮询，下一次至少隔这么久再发。正常的 Host 只在序号变化或 25 秒超时后回复；
+ * 序号没变却很快就回来的轮询，下一次至少隔这么久再发。正常的 Host 只在序号变化或 5 秒超时后回复；
  * 如果 Host 那边不挂起（例如没认出 since 参数、正在退出），不加这道限制页面会不停地发请求，拖慢 dsh。
  */
 export const POLL_MIN_IDLE_MS = 1_000
@@ -400,7 +400,7 @@ export function createStatusLoop(options: StatusLoopOptions): StatusLoop {
   const stopped = (): boolean => stop.signal.aborted
 
   const run = async (): Promise<void> => {
-    // 第一次不带序号：Host 立即回复当前状态，新打开的页面不用先等 25 秒。
+    // 第一次不带序号：Host 立即回复当前状态，新打开的页面不用先等一轮超时。
     let since: number | null = null
     let failures = 0
     while (!stopped()) {

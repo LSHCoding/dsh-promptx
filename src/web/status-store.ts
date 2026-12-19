@@ -21,13 +21,21 @@ export interface StatusStoreOptions {
   now?: (() => number) | undefined
   /**
    * 页面最后一次轮询或上报之后，多久之内仍算在线（用于挑选「打开配置页」的目标页面）。
-   * 默认 40 秒：长轮询 25 秒返回一次，留出页面重新发起请求的余量。
+   * 默认 40 秒：长轮询最多 5 秒返回一次，留足页面重新发起请求的余量。
    */
   onlineWindowMs?: number | undefined
 }
 
-/** 长轮询默认等待时长（design-spec 4.3）。 */
-export const DEFAULT_POLL_TIMEOUT_MS = 25_000
+/**
+ * 长轮询默认等待时长（design-spec 4.3 原为 25 秒）。
+ *
+ * 必须明显短于 dsh 桌面版安装更新时的 10 秒期限（原来是 25 秒，开着插件时桌面版每次更新都失败）：桌面版点「安装并重启」后，
+ * Host 先给 API 请求上锁，再等所有已经进来的请求结束才答复（dsh-desktop-host 的 updateTasks('lock')，
+ * 0.3.0-rc.3 的 lib/index.js 里 `await Promise.all(pendingRequests)`），这个控制请求在桌面版主进程那边只等 10 秒
+ * （DesktopHost.updateTasks，超时报 "desktop update: task inspection timed out"，更新不安装）。每个打开的 dsh 页面
+ * 都挂着一个这样的长轮询，挂得比 10 秒久，更新就一定超时。插件看不到这把锁，只能把挂起时间压短。
+ */
+export const DEFAULT_POLL_TIMEOUT_MS = 5_000
 
 /** 「打开配置页」请求的有效期：页面看到 ageMs 小于它才切页（design-spec 4.4、4.8）。 */
 export const NAVIGATE_TTL_MS = 60_000
