@@ -60,8 +60,8 @@ export interface RuntimeRemoveResult {
 
 export interface RouteDeps {
   store: StatusStore
-  /** 配置页「保存」：createConfigUpdater 的结果。 */
-  updateConfig: (patch: unknown) => Promise<ConfigUpdateResult>
+  /** 配置页「保存」。补丁已确认是普通对象，字段和值由它检查。 */
+  updateConfig: (patch: Record<string, unknown>) => Promise<ConfigUpdateResult>
   /** 配置页的「重启小窗」「显示小窗」「打开 PromptX 设置」。抛 PromptxError 时以 409 返回错误码。 */
   companion: {
     restart: () => Promise<void> | void

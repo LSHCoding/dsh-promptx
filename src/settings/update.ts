@@ -1,29 +1,28 @@
-// 配置页「保存」：校验整份改动，全部合法才一次写入（需求 S-01、F-01、7.10；design-spec 4.2、7.4、D6、D12）。
+// 改设置（设置窗口和 dsh 配置页共用）：校验整份改动，全部合法才一次写入（需求 S-01、F-01、7.10；design-spec 4.2、7.4、D6、D12）。
 //
-// 配置页把所有改动的字段一次提交。任何一个字段不合法就一个也不写，返回字段级错误，页面保留暂存的值；
-// 全部合法时调用 apply（index.ts 里是 settings.update('promptx', patch)）。apply 失败时同样什么都没写成，
+// dsh 配置页把所有改动的字段一次提交。任何一个字段不合法就一个也不写，返回字段级错误，页面保留暂存的值；
+// 全部合法时调用 apply（写 settings.json，见 store.ts）。apply 失败时同样什么都没写成，
 // 返回 promptx/settings/unavailable。
 //
-// 库目录的位置检查（7.4）在 config.ts 的 checkLibraryDir 之外补上需要读文件系统的部分：
+// 库目录的位置检查（7.4）在 location.ts 的 checkLibraryDir 之外补上需要读文件系统的部分：
 // 写下的路径和「它最近一个已存在的上级目录的 realpath + 其余各段」都要检查，否则一个指向 dsh 数据目录或技能目录的
 // 符号链接就能绕过字面上的检查；macOS、Windows 上比较时不区分大小写。
 
 import { realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { checkLibraryDir, resolveLibraryDir, RUNTIME_SOURCES } from '../config.ts'
-import type { LibraryLocationContext } from '../config.ts'
 import { expandHome } from '../paths.ts'
 import { parseAccelerator } from '../shared/accelerator.ts'
 import { toErrorInfo } from '../shared/errors.ts'
-import type { ConfigFieldError, ConfigUpdateResult, ErrorInfo, PromptxConfig } from '../shared/types.ts'
+import type { AppConfig, ConfigFieldError, ConfigUpdateResult, ErrorInfo } from '../shared/types.ts'
 import { conflictingShortcutFields, SHORTCUT_CONFIG_FIELDS } from '../shared/window-shortcuts.ts'
+import { checkLibraryDir, resolveLibraryDir, type LibraryLocationContext } from './location.ts'
 
-/** 库目录位置检查需要的上下文：在 config.ts 的基础上加上 dsh 另配的技能目录和 agents 目录。 */
+/** 库目录位置检查需要的上下文：在 location.ts 的基础上加上 dsh 另配的技能目录和 agents 目录。 */
 export interface LocationContext extends LibraryLocationContext {
-  /** dsh-skill-filesystem 生效配置里的 customSkillDirs（经 configEditor 读到；读不到时不传）。 */
+  /** dsh-skill-filesystem 生效配置里的 customSkillDirs（Host 经 host.state 告诉小程序）。 */
   extraSkillDirs?: readonly string[] | undefined
-  /** dsh-skill-filesystem 生效配置里的 agentsHome。 */
+  /** dsh-skill-filesystem 生效配置里的 agentsHome，来源同上。 */
   agentsHome?: string | undefined
   /** 读 DSH_AGENTS_HOME 用，默认 process.env；测试时替换。 */
   env?: Readonly<Record<string, string | undefined>> | undefined
@@ -31,20 +30,20 @@ export interface LocationContext extends LibraryLocationContext {
 
 export interface ConfigUpdaterDeps {
   locationContext: () => LocationContext
-  currentConfig: () => PromptxConfig
+  currentConfig: () => AppConfig
   platform: string
   /** 写入已校验、已规范化的改动。 */
-  apply: (patch: Partial<PromptxConfig>) => Promise<void>
+  apply: (patch: Partial<AppConfig>) => Promise<void>
 }
 
 /**
- * 优化指令的长度上限。指令写进 profile 的 cordis.patch.yml，并随每次优化请求发给模型；
+ * 优化指令的长度上限。指令写进设置文件，并随每次优化请求发给模型；
  * 远超这个长度的值只会让文件膨胀、请求失败，按不合法处理。
  */
 export const MAX_INSTRUCTION_LENGTH = 100_000
 
-/** 编译期保证列全了 PromptxConfig 的字段：少一个、多一个都过不了类型检查。 */
-const CONFIG_FIELDS: Record<keyof PromptxConfig, true> = {
+/** 编译期保证列全了 AppConfig 的字段：少一个、多一个都过不了类型检查。 */
+const CONFIG_FIELDS: Record<keyof AppConfig, true> = {
   libraryDir: true,
   confirmDelete: true,
   convertMiddleDot: true,
@@ -59,21 +58,20 @@ const CONFIG_FIELDS: Record<keyof PromptxConfig, true> = {
   shortcutSettings: true,
   shortcutClose: true,
   hideOnBlur: true,
-  runtimeSource: true,
 }
 
-type FieldErrors = Partial<Record<keyof PromptxConfig, ConfigFieldError>>
+type FieldErrors = Partial<Record<keyof AppConfig, ConfigFieldError>>
 
 export function createConfigUpdater(deps: ConfigUpdaterDeps): (patch: unknown) => Promise<ConfigUpdateResult> {
   const update = async (patch: unknown): Promise<ConfigUpdateResult> => {
-    let validated: { ok: true; patch: Partial<PromptxConfig> } | { ok: false; result: ConfigUpdateResult }
+    let validated: { ok: true; patch: Partial<AppConfig> } | { ok: false; result: ConfigUpdateResult }
     try {
       validated = await validatePatch(patch, deps)
     } catch (error) {
       return { ok: false, errors: {}, error: unavailable(error) }
     }
     if (!validated.ok) return validated.result
-    // 页面在没有改动时不提交；万一提交了空改动，也不去碰 profile 文件。
+    // 页面在没有改动时不提交；万一提交了空改动，也不去碰设置文件。
     if (Object.keys(validated.patch).length === 0) return { ok: true }
     try {
       await deps.apply(validated.patch)
@@ -102,7 +100,7 @@ export async function checkLibraryLocation(value: string, ctx: LocationContext):
   if (value.trim() === '') return null
 
   const platform = ctx.platform ?? process.platform
-  // macOS、Windows 默认的文件系统不区分大小写（和 config.ts 的规则一致）。
+  // macOS、Windows 默认的文件系统不区分大小写（和 location.ts 的规则一致）。
   const fold = (path: string) => (platform === 'darwin' || platform === 'win32' ? path.toLowerCase() : path)
   const home = ctx.home ?? homedir()
   const target = resolveLibraryDir(value, ctx)
@@ -150,14 +148,14 @@ export async function checkLibraryRoot(root: string, ctx: LocationContext): Prom
 async function validatePatch(
   patch: unknown,
   deps: ConfigUpdaterDeps,
-): Promise<{ ok: true; patch: Partial<PromptxConfig> } | { ok: false; result: ConfigUpdateResult }> {
+): Promise<{ ok: true; patch: Partial<AppConfig> } | { ok: false; result: ConfigUpdateResult }> {
   if (!isPlainObject(patch)) return badRequest('patch must be an object')
   for (const key of Object.keys(patch)) {
     if (!Object.hasOwn(CONFIG_FIELDS, key)) return badRequest(`unknown field: ${key.slice(0, 64)}`)
   }
 
   const errors: FieldErrors = {}
-  const out: Partial<PromptxConfig> = {}
+  const out: Partial<AppConfig> = {}
 
   if (Object.hasOwn(patch, 'libraryDir')) {
     const value = patch.libraryDir
@@ -212,12 +210,6 @@ async function validatePatch(
     for (const field of conflictingShortcutFields(out, deps.currentConfig(), deps.platform)) {
       errors[field] = 'shortcut-conflict'
     }
-  }
-  if (Object.hasOwn(patch, 'runtimeSource')) {
-    const value = patch.runtimeSource
-    const source = RUNTIME_SOURCES.find(item => item === value)
-    if (source === undefined) errors.runtimeSource = 'value-invalid'
-    else out.runtimeSource = source
   }
 
   if (Object.keys(errors).length > 0) return { ok: false, result: { ok: false, errors } }

@@ -27,6 +27,7 @@ export const IPC_CHANNELS = {
   settingsChooseLibraryDir: 'promptx:settings.chooseLibraryDir',
   settingsOpenLibraryDir: 'promptx:settings.openLibraryDir',
   settingsOpenInDsh: 'promptx:settings.openInDsh',
+  settingsSetAutostart: 'promptx:settings.setAutostart',
   settingsClose: 'promptx:settings.close',
   // 渲染进程 send，主进程 on（没有返回值）
   ready: 'promptx:ready',

@@ -91,7 +91,7 @@ describe('preload: exposure', () => {
     expect([...electron.state.exposed.keys()]).toEqual(['promptx'])
     expect(bridge.platform).toBe(process.platform)
     expect(Object.keys(bridge).sort()).toEqual(['call', 'e2eDone', 'entryEditor', 'flushed', 'getConfig', 'on', 'platform', 'prefs', 'ready', 'settings', 'window'])
-    expect(Object.keys(bridge.settings).sort()).toEqual(['chooseLibraryDir', 'close', 'getState', 'openInDsh', 'openLibraryDir', 'setRecording', 'update'])
+    expect(Object.keys(bridge.settings).sort()).toEqual(['chooseLibraryDir', 'close', 'getState', 'openInDsh', 'openLibraryDir', 'setAutostart', 'setRecording', 'update'])
     expect(JSON.stringify(Object.keys(bridge.window).sort())).toBe(JSON.stringify(
       ['copyAndHide', 'copyText', 'getBounds', 'hide', 'openSettings', 'setMinWidth', 'setWidth'],
     ))
@@ -230,6 +230,8 @@ describe('preload: settings window (V0.1.6)', () => {
     invoke.mockRejectedValue(new Error('untrusted sender'))
     await expect(bridge.settings.getState()).resolves.toEqual({ ok: false, error: { code: 'promptx/channel/closed' } })
     await expect(bridge.settings.update({ convertYen: true })).resolves.toEqual({ ok: false, error: { code: 'promptx/channel/closed' } })
+    await expect(bridge.settings.setAutostart(true)).resolves.toEqual({ ok: false, error: { code: 'promptx/channel/closed' } })
+    expect(invoke).toHaveBeenLastCalledWith(IPC_CHANNELS.settingsSetAutostart, true)
     await expect(bridge.settings.openInDsh()).resolves.toEqual({ ok: false, error: { code: 'promptx/settings/unavailable' } })
     await expect(bridge.settings.close()).resolves.toBeUndefined()
     expect(invoke).toHaveBeenLastCalledWith(IPC_CHANNELS.settingsClose)

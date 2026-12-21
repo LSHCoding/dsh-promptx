@@ -1,5 +1,5 @@
 // 全局快捷键（Electron 加速键写法）的校验、规范化和显示（需求 S-02、F-01，技术方案 5.4）。
-// 配置页校验、Host 写配置、小程序注册快捷键、界面显示都用这里的同一套规则，避免某一处放过了另一处不认的写法。
+// 配置页校验、写配置、小程序注册快捷键、界面显示都用这里的同一套规则，避免某一处放过了另一处不认的写法。
 
 export type AcceleratorModifier = 'CommandOrControl' | 'Command' | 'Control' | 'Alt' | 'Shift' | 'Super'
 

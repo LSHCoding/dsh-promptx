@@ -3,7 +3,7 @@
 // - 读：文件不存在、不是 JSON、版本不认识时整份用默认值；单个分段写坏了只把那一段换成默认值，数值超出 5.7 的范围时夹到范围内。
 // - 写：渲染进程的修改先合并进内存，500 ms 内没有新的修改再落盘（拖动分隔线、拖动窗口时每秒几十次）。
 //   先写同目录的临时文件再改名，读到的永远是完整的旧文件或新文件；退出前 flushSync 把没落盘的改动写掉。
-// - 所有 profile 共用这个文件，两个小程序各自整份写入，后写的生效。
+// - 一个数据目录只有一个小程序，只有它写这个文件。
 
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'

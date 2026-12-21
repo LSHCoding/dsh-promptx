@@ -24,12 +24,10 @@ function statusLine(items: TrayItem[]): string {
 }
 
 describe('buildTrayModel: menu structure', () => {
-  it('lists status, show/hide, reset, separator, settings and restart, and never a quit item (F-05, Q21)', () => {
+  it('lists status, show/hide, reset, separator, settings, restart and quit (F-05, V0.1.10)', () => {
     const model = buildTrayModel(base)
-    expect(model.items.map(item => item.kind)).toEqual(['status', 'separator', 'action', 'action', 'separator', 'action', 'action'])
-    expect(actions(model.items).map(item => item.action)).toEqual(['toggle', 'reset-position', 'settings', 'restart'])
-    expect(JSON.stringify(model).toLowerCase()).not.toContain('quit')
-    expect(JSON.stringify(model)).not.toContain('退出')
+    expect(model.items.map(item => item.kind)).toEqual(['status', 'separator', 'action', 'action', 'separator', 'action', 'action', 'action'])
+    expect(actions(model.items).map(item => item.action)).toEqual(['toggle', 'reset-position', 'settings', 'restart', 'quit'])
   })
 
   it('shows the running state, the shortcut state and the runtime version', () => {
@@ -52,7 +50,7 @@ describe('buildTrayModel: menu structure', () => {
   it('uses English labels for the English locale', () => {
     const model = buildTrayModel({ ...base, locale: 'en', visible: true })
     expect(statusLine(model.items)).toBe('● Running · Global shortcut active · Runtime 44.10.2')
-    expect(actions(model.items).map(item => item.label)).toEqual(['Hide PromptX', 'Reset Window Position', 'Settings…', 'Restart Window'])
+    expect(actions(model.items).map(item => item.label)).toEqual(['Hide PromptX', 'Reset Window Position', 'Settings…', 'Restart Window', 'Quit PromptX'])
   })
 })
 

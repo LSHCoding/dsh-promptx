@@ -7,7 +7,7 @@
 import { acceleratorFromKeyEvent, type AcceleratorKeyEvent } from '../../../shared/accelerator.ts'
 import type { PromptxBridge, SettingsSnapshot } from '../../../shared/bridge.ts'
 import { errorReason, translate, type Locale } from '../../../shared/i18n/index.ts'
-import type { ErrorInfo, PromptxConfig, SettingsSection } from '../../../shared/types.ts'
+import type { AppConfig, ErrorInfo, SettingsSection } from '../../../shared/types.ts'
 import { isComposingKey } from '../appearance.ts'
 import { runTask } from '../controller/context.ts'
 import { createStore, type Store } from '../state/store.ts'
@@ -117,7 +117,7 @@ export class SettingsController {
   }
 
   /** 页面上显示的配置：Host 的配置盖上还在等待的提交值。还没取到配置时为 null。 */
-  config(): PromptxConfig | null {
+  config(): AppConfig | null {
     const { snapshot, pending } = this.store.getState()
     return snapshot?.data == null ? null : effectiveConfig(snapshot.data.config, pending, this.now())
   }
@@ -160,7 +160,7 @@ export class SettingsController {
   // ───────────────────────────── 提交 ─────────────────────────────
 
   /** 提交一组改动。返回是否已被 Host 接受。 */
-  async submit(patch: Partial<PromptxConfig>): Promise<boolean> {
+  async submit(patch: Partial<AppConfig>): Promise<boolean> {
     const fields = Object.keys(patch) as ConfigField[]
     if (fields.length === 0 || this.disposed) return false
     const token = ++this.nextToken
@@ -210,11 +210,6 @@ export class SettingsController {
 
   setToggle(field: 'convertMiddleDot' | 'convertYen' | 'confirmDelete', value: boolean): void {
     runTask(this.submit({ [field]: value }))
-  }
-
-  setRuntimeSource(value: PromptxConfig['runtimeSource']): void {
-    if (this.config()?.runtimeSource === value) return
-    runTask(this.submit({ runtimeSource: value }))
   }
 
   // ───────────────────────────── 快捷键 ─────────────────────────────

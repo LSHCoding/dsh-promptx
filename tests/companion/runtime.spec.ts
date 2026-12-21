@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { crc32 } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
-import { pidAlive } from '../../src/companion/process-utils.ts'
+import { pidAlive } from '../../src/local/process-utils.ts'
 import {
   defaultExtractor,
   executableSegments,

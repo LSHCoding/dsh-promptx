@@ -23,7 +23,7 @@ import type { HostLogger, RuntimeApi, RuntimeInstall, RuntimeManagerOptions } fr
 import { PromptxError, toErrorInfo, type ErrorCode } from '../shared/errors.ts'
 import type { ErrorInfo, RuntimeSource, RuntimeState, RuntimeStatus } from '../shared/types.ts'
 import { ELECTRON_ASSETS, ELECTRON_VERSION, type RuntimeTarget } from './electron-release.ts'
-import { errnoCode, errorDetail, parsePid, pidAlive } from './process-utils.ts'
+import { errnoCode, errorDetail, parsePid, pidAlive } from '../local/process-utils.ts'
 
 /** 国内镜像（Q18：`auto` 先用它）。 */
 export const MIRROR_BASE_URL = 'https://cdn.npmmirror.com/binaries/electron'

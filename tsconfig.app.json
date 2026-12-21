@@ -4,5 +4,14 @@
     "lib": ["ES2024", "ESNext.Disposable"],
     "types": ["node"]
   },
-  "include": ["src/app/main/**/*.ts", "src/app/preload/**/*.ts", "src/shared/**/*.ts"]
+  "include": [
+    "src/app/main/**/*.ts",
+    "src/app/preload/**/*.ts",
+    "src/data-handlers.ts",
+    "src/draft/file-store.ts",
+    "src/library/**/*.ts",
+    "src/local/**/*.ts",
+    "src/settings/**/*.ts",
+    "src/shared/**/*.ts"
+  ]
 }

@@ -2,7 +2,7 @@
 // 由主进程的适配层转成 Electron 的 Menu；状态、语言、可见性变化时重新计算并整份替换菜单。
 //
 // 菜单（需求 5.11 的线框图）：状态说明（不可点）、分隔线、显示 / 隐藏 PromptX（带快捷键）、重置窗口位置、
-// 分隔线、设置…、重启小窗。不放「退出」（Q21）：不想用时在 dsh 里停用插件。
+// 分隔线、设置…、重启小窗、退出 PromptX。小程序常驻、不随 dsh 退出（V0.1.10），所以要有「退出」。
 
 import { formatAccelerator, parseAccelerator } from '../../shared/accelerator.ts'
 import type { ShortcutStatus } from '../../shared/types.ts'
@@ -12,7 +12,7 @@ import { fill, MAIN_STRINGS, type MainStrings } from './strings.ts'
 /** 三种图标：正常、提醒（快捷键没登记或可能冲突）、出错（小窗界面崩溃后正在重载）。 */
 export type TrayIconState = 'normal' | 'warn' | 'error'
 
-export type TrayAction = 'toggle' | 'reset-position' | 'settings' | 'restart'
+export type TrayAction = 'toggle' | 'reset-position' | 'settings' | 'restart' | 'quit'
 
 export type TrayItem =
   | { kind: 'status'; label: string }
@@ -122,6 +122,7 @@ export function buildTrayModel(input: TrayModelInput): TrayModel {
       { kind: 'separator' },
       { kind: 'action', action: 'settings', label: strings.settings, accelerator: null },
       { kind: 'action', action: 'restart', label: strings.restart, accelerator: null },
+      { kind: 'action', action: 'quit', label: strings.quit, accelerator: null },
     ],
   }
 }

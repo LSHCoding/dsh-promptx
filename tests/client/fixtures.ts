@@ -30,7 +30,6 @@ export function makeStatus(overrides: Partial<PanelStatus> = {}): PanelStatus {
     shortcut: { accelerator: 'Control+P', registered: true },
     navigate: null,
     platform: 'darwin',
-    instance: 'active',
     companionPid: 4242,
     ...overrides,
   }

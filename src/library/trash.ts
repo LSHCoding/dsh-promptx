@@ -17,7 +17,7 @@ export const RECORD_VERSION = 1
 
 /**
  * 记录文件的大小上限。每项约 300 字节，4 MiB 能记一万多项；更大的按读不出来处理，
- * 不把整个文件读进内存再在 Host 主线程上解析（审查 SEC-02）。
+ * 不把整个文件读进内存再在主线程上解析（审查 SEC-02）。
  */
 export const MAX_RECORD_BYTES = 4 * 1024 * 1024
 

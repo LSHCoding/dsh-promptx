@@ -3,7 +3,7 @@
 
 import { formatAccelerator, parseAccelerator, type AcceleratorModifier } from '../../../shared/accelerator.ts'
 import { errorReason, translate, type Locale, type MessageKey } from '../../../shared/i18n/index.ts'
-import type { ConfigFieldError, ErrorInfo, PromptxConfig, SettingsData, ShortcutStatus } from '../../../shared/types.ts'
+import type { AppConfig, ConfigFieldError, ErrorInfo, SettingsData, ShortcutStatus } from '../../../shared/types.ts'
 import {
   conflictingShortcutFields,
   DEFAULT_TOOLBAR_SHORTCUTS,
@@ -14,7 +14,7 @@ import {
 
 export type ShortcutField = 'globalShortcut' | ToolbarShortcutField
 
-export type ConfigField = keyof PromptxConfig
+export type ConfigField = keyof AppConfig
 
 export type FieldErrors = Partial<Record<ConfigField, ConfigFieldError>>
 
@@ -83,7 +83,7 @@ export function shortcutTokens(value: string, field: ShortcutField, platform: st
  * 提交前本地能查出的问题：写法不合法，或和另一个动作、「复制并隐藏」用同一组键。
  * 其余规则（库目录位置）只有 Host 知道，提交后由它返回。和 Host 用同一个 conflictingShortcutFields。
  */
-export function localShortcutError(field: ShortcutField, value: string, config: PromptxConfig, platform: string): ConfigFieldError | null {
+export function localShortcutError(field: ShortcutField, value: string, config: AppConfig, platform: string): ConfigFieldError | null {
   if (value === '') return null
   if (!parseAccelerator(value, shortcutScope(field)).ok) return field === 'globalShortcut' ? 'shortcut-invalid' : 'window-shortcut-invalid'
   return conflictingShortcutFields({ [field]: value }, config, platform).includes(field) ? 'shortcut-conflict' : null
@@ -164,7 +164,7 @@ export function omitFields<V>(record: Partial<Record<ConfigField, V>>, fields: r
 }
 
 /** 新配置到达：已经等于提交值的、过期的覆盖值去掉。没有变化时返回原对象。 */
-export function settlePending(pending: PendingValues, config: PromptxConfig, now: number): PendingValues {
+export function settlePending(pending: PendingValues, config: AppConfig, now: number): PendingValues {
   const settled = (Object.keys(pending) as ConfigField[]).filter((field) => {
     const item = pending[field]
     return item !== undefined && (config[field] === item.value || now > item.until)
@@ -173,11 +173,11 @@ export function settlePending(pending: PendingValues, config: PromptxConfig, now
 }
 
 /** 页面上显示的配置：Host 的配置盖上还在等待的提交值。 */
-export function effectiveConfig(config: PromptxConfig, pending: PendingValues, now: number): PromptxConfig {
+export function effectiveConfig(config: AppConfig, pending: PendingValues, now: number): AppConfig {
   const result: Record<string, unknown> = { ...config }
   for (const field of Object.keys(pending) as ConfigField[]) {
     const item = pending[field]
     if (item !== undefined && now <= item.until) result[field] = item.value
   }
-  return result as unknown as PromptxConfig
+  return result as unknown as AppConfig
 }

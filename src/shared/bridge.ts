@@ -1,10 +1,11 @@
 // 小窗渲染进程能用的接口：预加载脚本用 contextBridge 暴露为 window.promptx。
 // 渲染进程不能直接访问 Node 和 Electron，只能经过这些白名单方法；主进程再核对消息来源，
-// 数据类请求转给 Host（见 protocol.ts 的 RENDERER_FORWARDED_METHODS）。
+// 数据类请求自己处理，要用 dsh 的转给 Host（见 protocol.ts 的 RENDERER_FORWARDED_METHODS、AGENT_METHODS）。
 
 import type { CompanionRequests, RendererForwardedMethod } from './protocol.ts'
 import { folderOf, normalizeTagPhrases } from './library-rules.ts'
 import type {
+  AppConfig,
   Binding,
   CompanionConfig,
   ConfigUpdateResult,
@@ -14,7 +15,6 @@ import type {
   LibraryScope,
   OptimizeEvent,
   PromptMetadata,
-  PromptxConfig,
   SaveConflict,
   SettingsData,
   SettingsSection,
@@ -58,7 +58,7 @@ export interface BridgeEvents {
   'settings.state': SettingsSnapshot
   /** 设置窗口正在录制快捷键时按下了已登记的全局快捷键：系统先拦下了这次按键，由主进程转来作为录到的组合。 */
   'settings.shortcutPressed': { accelerator: string }
-  /** Host 推来的配置；外观里的「跟随系统」已由主进程解析成具体的语言和明暗。 */
+  /** 配置、外观或连着的 dsh 变了；外观里的「跟随系统」已由主进程解析成具体的语言和明暗。 */
   'config': ResolvedConfig
   'optimize.event': OptimizeEvent
   'library.changed': { libraryDir: string }
@@ -140,9 +140,9 @@ export interface EntryEditorBridge {
   close(generation?: number): Promise<void>
 }
 
-/** 设置窗口的状态，由主进程组装：Host 给的配置和说明，加上小程序自己知道的快捷键登记结果和版本。 */
+/** 设置窗口的状态，由主进程组装：配置和说明，加上快捷键登记结果、版本和开机自启。 */
 export interface SettingsSnapshot {
-  /** Host 给的配置和说明；还没取到或取失败时为 null。 */
+  /** 配置和说明；还没取到或取失败时为 null。 */
   data: SettingsData | null
   /** 最近一次取数失败的原因；取到后为 null。 */
   error: ErrorInfo | null
@@ -150,6 +150,8 @@ export interface SettingsSnapshot {
   shortcut: ShortcutStatus | null
   /** 小程序运行的 Electron 版本。 */
   electronVersion: string
+  /** 开机自启（V0.1.10，只有 macOS 支持）。 */
+  autostart: { supported: boolean; enabled: boolean }
   /** 外观：语言和明暗已按系统解析好。 */
   config: ResolvedConfig | null
   /** 入口要求显示的分区。seq 递增，页面只在看到更大的 seq 时切换，用户自己切的分区不会被之后的刷新冲掉。 */
@@ -159,14 +161,16 @@ export interface SettingsSnapshot {
 /** 设置窗口的接口（V0.1.6）。只接受设置窗口自己的 webContents。 */
 export interface SettingsBridge {
   getState(): Promise<BridgeResult<SettingsSnapshot>>
-  /** 提交改动，Host 校验后写入；字段错误放在结果里。 */
-  update(patch: Partial<PromptxConfig>): Promise<BridgeResult<ConfigUpdateResult>>
+  /** 提交改动，校验后写入；字段错误放在结果里。 */
+  update(patch: Partial<AppConfig>): Promise<BridgeResult<ConfigUpdateResult>>
   /** 弹出系统的选择文件夹对话框；取消时为 null。 */
   chooseLibraryDir(): Promise<BridgeResult<string | null>>
   /** 在文件管理器里打开当前生效的库目录（路径由主进程决定，不由页面传入）。 */
   openLibraryDir(): Promise<BridgeResult<null>>
   /** 打开 dsh 插件页里 PromptX 的配置页（原来的「设置」流程），之后隐藏小窗。navigated 表示已有 dsh 页面切过去。 */
   openInDsh(): Promise<BridgeResult<{ navigated: boolean }>>
+  /** 打开或关闭开机自启，下次登录生效。 */
+  setAutostart(enabled: boolean): Promise<BridgeResult<null>>
   /** 开始或结束录制快捷键：录制期间全局快捷键不切换小窗。 */
   setRecording(active: boolean): void
   close(): Promise<void>
@@ -186,7 +190,7 @@ export interface PromptxBridge {
   settings: SettingsBridge
   /** 运行平台（process.platform）。 */
   readonly platform: string
-  /** 把请求转给 Host。失败时 Promise 以 { ok: false, error } 结束，不抛异常。 */
+  /** 把请求交给主进程。失败时 Promise 以 { ok: false, error } 结束，不抛异常。 */
   call<M extends RendererForwardedMethod>(method: M, params: CompanionRequests[M]['params']): Promise<BridgeResult<CompanionRequests[M]['result']>>
   /** 订阅主进程事件，返回取消订阅的函数。 */
   on<E extends BridgeEventName>(event: E, listener: (payload: BridgeEvents[E]) => void): () => void
@@ -196,7 +200,7 @@ export interface PromptxBridge {
   flushed(id: number): void
   /** 响应 e2e 事件。 */
   e2eDone(id: number, result: { ok: boolean; data: Record<string, unknown> }): void
-  /** 当前配置（主进程收到 hello 回复后才有；之前为 null）。 */
+  /** 当前配置（窗口建好之前就有；拿不到时为 null）。 */
   getConfig(): Promise<ResolvedConfig | null>
   window: {
     /** 隐藏小窗并把焦点还给原来的应用。 */

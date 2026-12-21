@@ -1,19 +1,19 @@
-// 同一个 profile 只允许一个 PromptX 实例（design-spec 4.1、D21）。两个 dsh 进程用同一个 profile 时
-// （例如桌面版和 `dsh --profile desktop` 同时开着），dsh 的 JSON 存储没有跨进程锁，两边都写草稿会互相覆盖（产品红线 1），
-// 所以后启动的那个不打开草稿、不启动小程序。
+// 同一个数据目录只允许一个小程序（V0.1.10 design-spec 4.2）。两个小程序同时写同一份草稿和设置会互相覆盖（产品红线 1），
+// 所以拿不到锁的那个直接退出。先取 Electron 的单实例锁，再取这里的锁文件：几乎同时启动的两个 Electron 在 macOS 上
+// 可能都拿到 Electron 的锁（dsh-todo 审查 #40）。
 //
-// 锁文件是 `<dsh>/promptx/locks/instance-<profile 哈希>.lock`，用 `wx` 独占创建并写入 pid。已存在时读出 pid：
+// 锁文件是 `<dsh>/promptx/locks/app.lock`，用 `wx` 独占创建并写入 pid。已存在时读出 pid：
 // 进程已不在（`process.kill(pid, 0)` 抛 ESRCH）才接管；存活（包括 EPERM：进程在但属于别的用户）就视为被占用。
 // 接管的做法照 @deepseek-ai/dsh-atomic-write 的 withFileLock：读到同一份记录的接管者先抢一个以记录命名的认领文件，
 // 拿到认领后再核对一次锁还是那份记录、持有者仍然不在，才删。这样两个接管者不会把对方刚建好的新锁当成旧锁删掉。
 //
-// 记录里正好是本进程自己的 pid 时，「pid 还活着」说明不了被谁占用：可能是本进程里另一个实例持有（插件重载时旧实例还在收尾），
-// 也可能是上一个恰好用过同一个 pid 的 dsh 进程崩溃后留下的（重启电脑后登录项拿到相同 pid 并不罕见）。后一种按存活处理的话，
-// 这个 profile 的 PromptX 会一直报「另一个 dsh 进程已在运行」。所以本进程持有的锁另外记在进程级的登记表里：
+// 记录里正好是本进程自己的 pid 时，「pid 还活着」说明不了被谁占用：可能是本进程已经持有，
+// 也可能是上一个恰好用过同一个 pid 的小程序崩溃后留下的（重启电脑后登录项拿到相同 pid 并不罕见）。后一种按存活处理的话，
+// 小程序会一直起不来。所以本进程持有的锁另外记在进程级的登记表里：
 // 记录是本进程的 pid、登记表里却没有，就是上一个进程留下的，按持有者已不在接管。
 //
-// 心跳（审查 F2）：只看 pid 还不够。dsh 没走清理就退出（断电、强制退出、崩溃）后，记录里的 pid 可能已经被一个无关的进程复用，
-// 「pid 还活着」会让这个 profile 一直起不来小程序。所以持有者每 15 秒刷新一次锁文件的修改时间；pid 活着、修改时间却旧于 60 秒时
+// 心跳（审查 F2）：只看 pid 还不够。小程序没走清理就退出（断电、强制退出、崩溃）后，记录里的 pid 可能已经被一个无关的进程复用，
+// 「pid 还活着」会让小程序一直起不来。所以持有者每 15 秒刷新一次锁文件的修改时间；pid 活着、修改时间却旧于 60 秒时
 // 先记下怀疑，按本进程的单调时钟再等 45 秒，修改时间一直没变才接管。单调时钟在系统睡眠期间不走，电脑刚醒时持有者的心跳
 // 会先补上，不会被误判。持有者刷新时发现记录已经不是自己（被接管了），由调用方让出。
 
@@ -23,8 +23,10 @@ import { dirname, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { setTimeout as delay } from 'node:timers/promises'
 
-import { PromptxError } from '../shared/errors.ts'
-import { errnoCode, parsePid, pidAlive } from './process-utils.ts'
+import { errnoCode, parsePid, pidAlive } from '../../local/process-utils.ts'
+import { PromptxError } from '../../shared/errors.ts'
+import type { CompanionLogger } from './logger.ts'
+import { runTask } from './tasks.ts'
 
 export interface HeldInstanceLock {
   acquired: true
@@ -61,52 +63,38 @@ const RECORD_RETRY_LIMIT = 10
 /** 认领文件放了这么久还在，说明认领者中途退出了，可以清掉。 */
 const CLAIM_STALE_MS = 10_000
 
-/**
- * 本进程持有（或正在取得）的实例锁路径。挂在 globalThis 上而不是模块变量：插件重载时模块可能被重新加载，
- * 模块变量看不到旧实例持有的锁。
- */
-const HELD_KEY = Symbol.for('dsh-promptx.instance-locks')
+/** 本进程持有（或正在取得）的实例锁路径。 */
+const heldLocks = new Set<string>()
 
 /** 正在怀疑的锁：路径 → 第一次看到修改时间过旧时的记录内容、修改时间和单调时钟读数。重试时据此确认。 */
 const suspicions = new Map<string, { record: string; mtimeMs: number; since: number }>()
 
-function heldLocks(): Set<string> {
-  const store = globalThis as unknown as Record<symbol, Set<string> | undefined>
-  let held = store[HELD_KEY]
-  if (held === undefined) {
-    held = new Set()
-    store[HELD_KEY] = held
-  }
-  return held
-}
-
 /**
  * 取得实例锁。pid 默认是本进程；测试可以传别的值模拟另一个进程。
- * 返回 `acquired: false` 时 holderPid 是持有者的 pid；它等于本进程的 pid 时，说明本进程里还有一个实例没释放
- * （例如插件重载时旧实例还在收尾）。调用方应当隔几秒再试：持有者退出、或者心跳停了足够久，重试时就能拿到。
+ * 返回 `acquired: false` 时 holderPid 是持有者的 pid。调用方隔一会儿再试：持有者退出、或者心跳停了足够久，重试时就能拿到。
  */
 export async function acquireInstanceLock(
   path: string,
   pid: number = process.pid,
   clock: LockClock = SYSTEM_CLOCK,
+  confirmMs: number = CONFIRM_MS,
 ): Promise<InstanceLockResult> {
   const own = pid === process.pid
   const key = resolve(path)
-  const held = heldLocks()
   if (own) {
     // 同步占位：本进程里同时来的第二个调用直接看到「已被本进程持有」，不用去和自己抢文件。
-    if (held.has(key)) return { acquired: false, holderPid: pid }
-    held.add(key)
+    if (heldLocks.has(key)) return { acquired: false, holderPid: pid }
+    heldLocks.add(key)
   }
   let result: InstanceLockResult
   try {
-    result = await acquireFile(path, pid, own, clock)
+    result = await acquireFile(path, pid, own, clock, confirmMs)
   } catch (error) {
-    if (own) held.delete(key)
+    if (own) heldLocks.delete(key)
     throw error
   }
   if (!result.acquired) {
-    if (own) held.delete(key)
+    if (own) heldLocks.delete(key)
     return result
   }
   suspicions.delete(key)
@@ -118,13 +106,13 @@ export async function acquireInstanceLock(
       try {
         await file.release()
       } finally {
-        if (own) held.delete(key)
+        if (own) heldLocks.delete(key)
       }
     },
   }
 }
 
-async function acquireFile(path: string, pid: number, own: boolean, clock: LockClock): Promise<InstanceLockResult> {
+async function acquireFile(path: string, pid: number, own: boolean, clock: LockClock, confirmMs: number): Promise<InstanceLockResult> {
   await mkdir(dirname(path), { recursive: true })
   let incomplete = 0
   for (let round = 0; round < MAX_ROUNDS; round++) {
@@ -143,7 +131,7 @@ async function acquireFile(path: string, pid: number, own: boolean, clock: LockC
     } else if (abandoned(holder, own)) {
       stillStale = () => Promise.resolve(abandoned(holder, own))
     } else {
-      const mtimeMs = await confirmedStale(path, record, clock)
+      const mtimeMs = await confirmedStale(path, record, clock, confirmMs)
       if (mtimeMs === null) return { acquired: false, holderPid: holder }
       // 接管前再核对一次修改时间：持有者恰好在这之间补上了心跳，就不能删。
       stillStale = async () => (await mtimeOf(path)) === mtimeMs
@@ -156,9 +144,9 @@ async function acquireFile(path: string, pid: number, own: boolean, clock: LockC
 /**
  * 持有者的 pid 活着时，按心跳判断它是不是早已不在、pid 被别的进程复用了。确认过期时返回当时的修改时间，否则返回 null。
  * 第一次看到修改时间旧于 STALE_MS 只记下怀疑；之后的调用（调用方的重试）发现同一份记录、同一个修改时间、
- * 并且距第一次已经过了 CONFIRM_MS（单调时钟），才算确认。
+ * 并且距第一次已经过了 confirmMs（单调时钟），才算确认。
  */
-async function confirmedStale(path: string, record: string, clock: LockClock): Promise<number | null> {
+async function confirmedStale(path: string, record: string, clock: LockClock, confirmMs: number): Promise<number | null> {
   const key = resolve(path)
   const mtimeMs = await mtimeOf(path)
   if (mtimeMs === null || clock.now() - mtimeMs <= STALE_MS) {
@@ -170,7 +158,7 @@ async function confirmedStale(path: string, record: string, clock: LockClock): P
     suspicions.set(key, { record, mtimeMs, since: clock.monotonic() })
     return null
   }
-  return clock.monotonic() - seen.since >= CONFIRM_MS ? mtimeMs : null
+  return clock.monotonic() - seen.since >= confirmMs ? mtimeMs : null
 }
 
 async function mtimeOf(path: string): Promise<number | null> {
@@ -292,5 +280,58 @@ function releaser(path: string, pid: number): () => Promise<void> {
     // 只删自己的锁：里面已经不是自己的 pid（被人接管过）就不动。
     const record = await readRecord(path)
     if (record !== undefined && parsePid(record) === pid) await rm(path, { force: true })
+  }
+}
+
+// ───────────────────────────── 启动时取的两把锁 ─────────────────────────────
+
+/** 拿不到锁文件时最多等这么久：上一个小程序可能正在退出（重启、更新）。 */
+export const APP_LOCK_WAIT_MS = 5_000
+const APP_LOCK_RETRY_MS = 200
+/**
+ * 已经拿到 Electron 的单实例锁时的确认时间。心跳停了 60 秒以上的持有者如果真的还在，它也持有 Electron 的锁，走不到这一步，
+ * 所以这时的旧锁基本就是残留，不用等满 CONFIRM_MS；要在 APP_LOCK_WAIT_MS 之内确认完，否则 pid 被复用时小程序永远起不来。
+ */
+const APP_LOCK_CONFIRM_MS = 2_000
+
+export interface AppLocksOptions {
+  /** Electron 的 app.requestSingleInstanceLock()。userData 要先设好，它按 userData 区分。 */
+  electronLock: () => boolean
+  /** `<root>/locks/app.lock` */
+  path: string
+  /** 锁文件被接管了：本进程卡住了很久，另一个小程序已经启动。调用方应当退出，不再写草稿和设置。 */
+  onLost: () => void
+  logger: CompanionLogger
+  clock?: LockClock
+  waitMs?: number
+}
+
+/** 依次取两把锁，拿不到时返回 null（调用方直接退出）。拿到后自己按心跳续着，直到 release()。 */
+export async function acquireAppLocks(options: AppLocksOptions): Promise<{ release(): Promise<void> } | null> {
+  if (!options.electronLock()) return null
+  const deadline = performance.now() + (options.waitMs ?? APP_LOCK_WAIT_MS)
+  for (;;) {
+    const lock = await acquireInstanceLock(options.path, process.pid, options.clock, APP_LOCK_CONFIRM_MS)
+    if (lock.acquired) {
+      const heartbeat = setInterval(() => {
+        runTask(options.logger, 'app-lock-heartbeat', async () => {
+          if (await lock.refresh()) return
+          clearInterval(heartbeat)
+          options.onLost()
+        })
+      }, HEARTBEAT_MS)
+      heartbeat.unref()
+      return {
+        release: () => {
+          clearInterval(heartbeat)
+          return lock.release()
+        },
+      }
+    }
+    if (performance.now() >= deadline) {
+      options.logger.warn('app-lock.held', { holder: lock.holderPid })
+      return null
+    }
+    await delay(APP_LOCK_RETRY_MS)
   }
 }

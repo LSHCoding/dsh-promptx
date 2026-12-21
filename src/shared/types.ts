@@ -124,7 +124,7 @@ export interface MetaPatch {
 export type MetaConflict = 'modified' | 'missing' | 'noFrontMatter' | 'invalidFrontMatter' | 'unsupportedLayout'
 
 /**
- * before 是 Host 读到并在其上修改的版本，after 是写入后的版本。小窗据此更新绑定：
+ * before 是读到并在其上修改的版本，after 是写入后的版本。小窗据此更新绑定：
  * 改的是绑定的文件且 before 等于绑定记下的版本时，把绑定的版本换成 after（并更新标题）；
  * 否则绑定不动，下次保存照常弹「文件已被外部修改」（design-spec 6.1）。
  */
@@ -216,7 +216,7 @@ export type OptimizeEvent =
 
 // ───────────────────────────── 配置与状态 ─────────────────────────────
 
-/** 插件配置（dsh 的 Config）。字段全部 volatile，修改不重启插件。 */
+/** 全部配置，dsh 配置页显示的就是它。除 runtimeSource 外由小程序保存（AppConfig）。 */
 export interface PromptxConfig extends ToolbarShortcuts {
   /** 空串表示默认的 `<dsh 数据目录>/promptx/library`。 */
   libraryDir: string
@@ -233,7 +233,29 @@ export interface PromptxConfig extends ToolbarShortcuts {
 
 export type RuntimeSource = 'auto' | 'mirror' | 'official'
 
-/** Host 推给小程序的配置。 */
+/**
+ * 小程序保存的配置（`<dsh>/promptx/settings.json`）。runtimeSource 在小程序启动之前就要用，继续存在 dsh 的 Config 里。
+ */
+export type AppConfig = Omit<PromptxConfig, 'runtimeSource'>
+
+/** 小程序告诉 Host 的设置：dsh 配置页据此显示。 */
+export interface CompanionSettings {
+  config: AppConfig
+  /** 展开后的库目录绝对路径。 */
+  effectiveLibraryDir: string
+}
+
+/** Host 告诉小程序的 dsh 状态：外观偏好和技能目录（库不能放在技能目录里）。 */
+export interface HostState {
+  /** null 表示跟随系统语言。 */
+  locale: 'zh' | 'en' | null
+  theme: 'light' | 'dark' | 'system'
+  /** 用户在 dsh 里另配的技能目录。 */
+  skillDirs: string[]
+  agentsHome: string | null
+}
+
+/** 小窗用的配置。 */
 export interface CompanionConfig {
   globalShortcut: string
   windowShortcuts: ToolbarShortcuts
@@ -246,7 +268,8 @@ export interface CompanionConfig {
   theme: 'light' | 'dark' | 'system'
   /** 展开后的库目录绝对路径，用于判断绑定是否还有效。 */
   libraryDir: string
-  profile: string
+  /** 当前连着的 dsh；没有时为 null。id 每换一个当前的 dsh 加一，渲染进程据此知道是不是换了一个。 */
+  dsh: { id: number; profile: string } | null
 }
 
 /**
@@ -257,7 +280,7 @@ export interface ShortcutStatus {
   accelerator: string
   /** 是否在系统里登记成功。macOS 的登记不是独占的，成功也可能和别的应用冲突（见 warning）。 */
   registered: boolean
-  /** 没有登记的原因：组合不合法、登记失败、已被另一个 profile 的 PromptX 使用。 */
+  /** 没有登记的原因：组合不合法、登记失败、已被另一个 PromptX 使用。 */
   error?: ErrorInfo
   /** 登记成功但可能冲突：与 macOS 的系统快捷键相同。 */
   warning?: ErrorInfo
@@ -322,8 +345,6 @@ export interface PanelStatus {
   navigate: { seq: number; ageMs: number } | null
   /** 平台（`process.platform`），配置页按它显示快捷键写法。 */
   platform: string
-  /** 同一个 profile 已有另一个 dsh 进程在运行 PromptX 时为 duplicate：这个进程不打开草稿、不启动小程序。 */
-  instance: 'active' | 'duplicate'
   /** 小程序进程号（运行中时），手工验收时用来结束进程。 */
   companionPid?: number
 }
@@ -331,9 +352,9 @@ export interface PanelStatus {
 /** 设置窗口的分区（V0.1.6）。 */
 export type SettingsSection = 'shortcuts' | 'editor' | 'library' | 'optimize' | 'about'
 
-/** settings.get 的结果：设置窗口要显示的配置和说明，由 Host 组装（V0.1.6 design-spec 4）。 */
+/** settings.get 的结果：设置窗口要显示的配置和说明（V0.1.6 design-spec 4），由小程序主进程组装。 */
 export interface SettingsData {
-  config: PromptxConfig
+  config: AppConfig
   /** 展开后的库目录绝对路径。 */
   effectiveLibraryDir: string
   /** 配置为空时使用的默认库目录 `<dsh>/promptx/library`。 */
@@ -341,13 +362,11 @@ export interface SettingsData {
   /** 当前平台的默认全局快捷键。 */
   defaultShortcut: string
   defaultInstruction: { zh: string; en: string }
-  /** 运行 dsh 的电脑的平台（`process.platform`）。 */
+  /** 平台（`process.platform`）。 */
   platform: string
-  /** 插件版本。 */
+  /** 小程序自己的版本，和装着它的插件版本相同。 */
   hostVersion: string
-  /** dsh profile 名（没有 profile 时为 default）。 */
-  profile: string
-  runtime: { version: string; source?: 'mirror' | 'official' }
+  runtime: { version: string }
 }
 
 export type ConfigFieldError =

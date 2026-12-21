@@ -68,11 +68,11 @@ export class MemoryLogger implements CompanionLogger {
   }
 }
 
-/** 每个测试一个临时目录，测试结束后删掉。返回取当前目录的函数。 */
-export function useTempDir(prefix: string): () => string {
+/** 每个测试一个临时目录，测试结束后删掉。返回取当前目录的函数。要开 socket 的测试把 parent 换成短的（路径长度有上限）。 */
+export function useTempDir(prefix: string, parent: string = tmpdir()): () => string {
   let dir = ''
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), `promptx-${prefix}-`))
+    dir = mkdtempSync(join(parent, `promptx-${prefix}-`))
   })
   afterEach(() => {
     rmSync(dir, { recursive: true, force: true })

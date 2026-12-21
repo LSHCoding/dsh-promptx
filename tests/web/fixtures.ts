@@ -49,7 +49,6 @@ export function statusPieces(): StatusPieces {
     companion: { state: 'waiting-runtime' },
     shortcut: null,
     platform: 'darwin',
-    instance: 'active',
   }
 }
 

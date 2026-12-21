@@ -420,7 +420,7 @@ export const en: Record<keyof typeof zh, string> = {
   'error.promptx/companion/exited': 'The PromptX window exited unexpectedly',
   'error.promptx/companion/heartbeat-lost': 'The PromptX window stopped responding',
   'error.promptx/companion/renderer-gone': 'The PromptX window crashed',
-  'error.promptx/instance/duplicate': 'Another dsh process is already running PromptX for this profile',
+  'error.promptx/dsh/offline': 'Open DeepSeek Harness first',
   'error.promptx/internal': 'Internal error',
   'error.promptx/channel/closed': 'Lost the connection to the plugin',
   'error.promptx/channel/timeout': 'The request timed out',

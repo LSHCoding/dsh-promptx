@@ -1,7 +1,5 @@
 import { describe, expect, it } from 'vitest'
 import {
-  FALLBACK_COMPANION_CONFIG,
-  parseCompanionConfig,
   resolveConfig,
   resolveLocale,
   resolveTheme,
@@ -23,7 +21,7 @@ const config: CompanionConfig = {
   locale: null,
   theme: 'system',
   libraryDir: '/Users/me/.dsh/promptx/library',
-  profile: 'web',
+  dsh: { id: 1, profile: 'web' },
 }
 
 describe('resolveLocale', () => {
@@ -59,7 +57,7 @@ describe('resolveTheme', () => {
 })
 
 describe('resolveConfig', () => {
-  it('keeps every Host field and adds the resolved locale and theme', () => {
+  it('keeps every field and adds the resolved locale and theme', () => {
     expect(resolveConfig(config, { languages: ['zh-CN'], dark: true })).toEqual({
       ...config,
       resolvedLocale: 'zh',
@@ -77,51 +75,5 @@ describe('resolveConfig', () => {
 describe('WINDOW_BACKGROUND', () => {
   it('matches the dsh base background tokens', () => {
     expect(WINDOW_BACKGROUND).toEqual({ light: '#ffffff', dark: '#151517' })
-  })
-})
-
-describe('parseCompanionConfig', () => {
-  it('keeps a valid configuration as it is and drops unknown fields', () => {
-    expect(parseCompanionConfig({ ...config, extra: 'x' }, null)).toEqual(config)
-  })
-
-  it('ignores payloads that are not objects', () => {
-    expect(parseCompanionConfig(null, config)).toBeNull()
-    expect(parseCompanionConfig('config', config)).toBeNull()
-    expect(parseCompanionConfig([config], config)).toBeNull()
-  })
-
-  it('keeps the previous value of a broken field instead of unregistering the shortcut', () => {
-    const previous = { ...config, globalShortcut: 'Control+Alt+P', theme: 'dark' as const }
-    expect(parseCompanionConfig({ ...config, globalShortcut: 42, theme: 'blue', hideOnBlur: 'yes' }, previous)).toEqual({
-      ...config,
-      globalShortcut: 'Control+Alt+P',
-      theme: 'dark',
-      hideOnBlur: false,
-    })
-  })
-
-  it('uses safe fallbacks without a previous configuration', () => {
-    expect(parseCompanionConfig({}, null)).toEqual(FALLBACK_COMPANION_CONFIG)
-    expect(FALLBACK_COMPANION_CONFIG.globalShortcut).toBe('')
-    expect(FALLBACK_COMPANION_CONFIG.theme).toBe('system')
-  })
-
-  it('defaults both input conversions on and preserves each previous value on malformed updates', () => {
-    expect(parseCompanionConfig({}, null)).toMatchObject({ convertMiddleDot: true, convertYen: true })
-    expect(parseCompanionConfig({ convertMiddleDot: false, convertYen: true }, config))
-      .toMatchObject({ convertMiddleDot: false, convertYen: true })
-    const previous = { ...config, convertMiddleDot: false, convertYen: false }
-    expect(parseCompanionConfig({ convertMiddleDot: 'true', convertYen: 1 }, previous))
-      .toMatchObject({ convertMiddleDot: false, convertYen: false })
-  })
-
-  it('maps locale tags the way the Host does (zh* is Chinese, anything else English)', () => {
-    expect(parseCompanionConfig({ ...config, locale: 'zh-CN' }, null)?.locale).toBe('zh')
-    expect(parseCompanionConfig({ ...config, locale: 'ZH_tw' }, null)?.locale).toBe('zh')
-    expect(parseCompanionConfig({ ...config, locale: 'fr' }, null)?.locale).toBe('en')
-    expect(parseCompanionConfig({ ...config, locale: ' ' }, null)?.locale).toBeNull()
-    expect(parseCompanionConfig({ ...config, locale: null }, { ...config, locale: 'zh' })?.locale).toBeNull()
-    expect(parseCompanionConfig({ ...config, locale: 5 }, { ...config, locale: 'zh' })?.locale).toBe('zh')
   })
 })

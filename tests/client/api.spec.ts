@@ -194,7 +194,6 @@ describe('parsePanelStatus：长轮询回复的形状检查', () => {
       { ...good, config: { ...good.config, runtimeSource: 'ftp' } },
       { ...good, runtime: { ...good.runtime, state: 'sleeping' } },
       { ...good, companion: { state: 'zombie' } },
-      { ...good, instance: 'other' },
     ]
     for (const value of broken) expect(parsePanelStatus(value)).toBeNull()
   })

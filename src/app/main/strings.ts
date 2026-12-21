@@ -27,6 +27,7 @@ export interface MainStrings {
   resetPosition: string
   settings: string
   restart: string
+  quit: string
   tooltip: string
   /** 认不出名字的系统快捷键。 */
   systemShortcut: string
@@ -53,6 +54,7 @@ export const MAIN_STRINGS: Readonly<Record<Locale, MainStrings>> = {
     resetPosition: '重置窗口位置',
     settings: '设置…',
     restart: '重启小窗',
+    quit: '退出 PromptX',
     tooltip: 'PromptX',
     systemShortcut: '系统快捷键',
     switchToDesktop: '切换到桌面 {n}',
@@ -75,6 +77,7 @@ export const MAIN_STRINGS: Readonly<Record<Locale, MainStrings>> = {
     resetPosition: 'Reset Window Position',
     settings: 'Settings…',
     restart: 'Restart Window',
+    quit: 'Quit PromptX',
     tooltip: 'PromptX',
     systemShortcut: 'system shortcut',
     switchToDesktop: 'Switch to Desktop {n}',

@@ -1,7 +1,9 @@
 // tsdown 之后的第二步：把小程序组装成 Electron 能直接加载的目录 lib/app/。
-// Electron 以「可执行文件 <lib/app 目录>」启动，读取这里的 package.json 的 main。
+// Electron 以「可执行文件 <小程序目录>」启动，读取这里的 package.json 的 main。
+// 最后把版本和构建号写进 build.json：Host 按它安装副本，并用构建号区分同一个版本号的不同构建（V0.1.10 design-spec 5.2）。
+import { createHash } from 'node:crypto'
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -37,4 +39,15 @@ mkdirSync(trayOut, { recursive: true })
 for (const name of readdirSync(join(root, 'assets', 'tray'))) {
   if (name.endsWith('.png')) cpSync(join(root, 'assets', 'tray', name), join(trayOut, name))
 }
+
+const buildFile = join(app, 'build.json')
+const files = readdirSync(app, { recursive: true, withFileTypes: true })
+  .filter(entry => entry.isFile())
+  .map(entry => join(entry.parentPath, entry.name))
+  .filter(file => file !== buildFile)
+  .map(file => relative(app, file).split(sep).join('/'))
+  .sort()
+const hash = createHash('sha256')
+for (const file of files) hash.update(file).update('\0').update(readFileSync(join(app, file))).update('\0')
+writeFileSync(buildFile, `${JSON.stringify({ version: pkg.version, build: hash.digest('hex').slice(0, 12) })}\n`)
 console.log('assembled lib/app')

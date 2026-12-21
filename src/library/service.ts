@@ -89,7 +89,7 @@ import type { IndexedFile } from './scan.ts'
 import { numberedNames, readTrashRecord, recordLockTarget, setAsideBrokenRecord, trashNameCandidates, writeTrashRecord } from './trash.ts'
 import type { TrashItem } from './trash.ts'
 
-/** 新建和移动文件的 requestId 在 Host 进程里记住最近多少个（design-spec 6.1）。 */
+/** 新建和移动文件的 requestId 在进程里记住最近多少个（design-spec 6.1）。 */
 const REMEMBERED_REQUESTS = 100
 
 /**

@@ -130,6 +130,9 @@ const bridge: PromptxBridge = {
     openInDsh() {
       return invokeResult<{ navigated: boolean }>(IPC_CHANNELS.settingsOpenInDsh, failure('promptx/settings/unavailable'))
     },
+    setAutostart(enabled) {
+      return invokeResult<null>(IPC_CHANNELS.settingsSetAutostart, failure('promptx/channel/closed'), enabled)
+    },
     setRecording(active) {
       ipcRenderer.send(IPC_CHANNELS.settingsRecording, active)
     },

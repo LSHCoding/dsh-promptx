@@ -34,13 +34,12 @@ describe('配置页文案', () => {
     expect(zh.download).toBe('下载')
     expect(zh.deleteRuntime).toBe('删除运行时')
     expect(zh.record).toBe('录制')
-    expect(zh.duplicateInstance).toContain('另一个 dsh 进程已在为这个 profile 运行 PromptX')
   })
 })
 
 describe('错误文案', () => {
   it('配置页会显示的错误码都有专门的文案', () => {
-    const shown = ERROR_CODES.filter(code => /^promptx\/(runtime|companion|shortcut|settings|instance|channel)\//.test(code) || code === 'promptx/internal')
+    const shown = ERROR_CODES.filter(code => /^promptx\/(runtime|companion|shortcut|settings|channel)\//.test(code) || code === 'promptx/internal')
     for (const code of shown) expect(errorText(tZh, { code }), code).not.toContain(code)
   })
 

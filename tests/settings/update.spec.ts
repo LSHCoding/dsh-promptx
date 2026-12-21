@@ -3,10 +3,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { PromptxError } from '../../src/shared/errors.ts'
-import type { PromptxConfig } from '../../src/shared/types.ts'
-import { checkLibraryLocation, checkLibraryRoot, createConfigUpdater, MAX_INSTRUCTION_LENGTH } from '../../src/web/config-update.ts'
-import type { LocationContext } from '../../src/web/config-update.ts'
-import { statusPieces, trapUnexpectedErrors } from './fixtures.ts'
+import type { AppConfig } from '../../src/shared/types.ts'
+import { checkLibraryLocation, checkLibraryRoot, createConfigUpdater, MAX_INSTRUCTION_LENGTH } from '../../src/settings/update.ts'
+import type { LocationContext } from '../../src/settings/update.ts'
+import { DEFAULT_APP_CONFIG } from '../fixtures/app-config.ts'
+import { trapUnexpectedErrors } from '../web/fixtures.ts'
 
 trapUnexpectedErrors()
 
@@ -152,10 +153,10 @@ describe('checkLibraryRoot', () => {
 
 // ───────────────────────────── 保存配置 ─────────────────────────────
 
-function updater(options: { apply?: (patch: Partial<PromptxConfig>) => Promise<void>; context?: () => LocationContext } = {}) {
-  const applied: Array<Partial<PromptxConfig>> = []
+function updater(options: { apply?: (patch: Partial<AppConfig>) => Promise<void>; context?: () => LocationContext } = {}) {
+  const applied: Array<Partial<AppConfig>> = []
   const locationContext = vi.fn(options.context ?? (() => ctx()))
-  let config = statusPieces().config
+  let config = DEFAULT_APP_CONFIG
   const update = createConfigUpdater({
     locationContext,
     currentConfig: () => config,
@@ -180,7 +181,6 @@ describe('createConfigUpdater', () => {
       optimizeInstruction: '  \n\t',
       globalShortcut: 'alt+ctrl+p',
       hideOnBlur: true,
-      runtimeSource: 'mirror',
     })).resolves.toEqual({ ok: true })
     expect(applied).toEqual([{
       libraryDir: '~/prompts',
@@ -190,7 +190,6 @@ describe('createConfigUpdater', () => {
       optimizeInstruction: '',
       globalShortcut: 'Control+Alt+P',
       hideOnBlur: true,
-      runtimeSource: 'mirror',
     }])
   })
 
@@ -228,7 +227,7 @@ describe('createConfigUpdater', () => {
 
   it('writes nothing when any field is invalid and reports every invalid field', async () => {
     const { update, applied } = updater()
-    await expect(update({ libraryDir: 'relative/dir', hideOnBlur: true, globalShortcut: 'P', runtimeSource: 'auto' })).resolves.toEqual({
+    await expect(update({ libraryDir: 'relative/dir', hideOnBlur: true, globalShortcut: 'P' })).resolves.toEqual({
       ok: false,
       errors: { libraryDir: 'library-dir-relative', globalShortcut: 'shortcut-invalid' },
     })
@@ -251,7 +250,6 @@ describe('createConfigUpdater', () => {
       optimizeInstruction: null,
       globalShortcut: false,
       hideOnBlur: 1,
-      runtimeSource: 'cdn',
     })).resolves.toEqual({
       ok: false,
       errors: {
@@ -262,7 +260,6 @@ describe('createConfigUpdater', () => {
         optimizeInstruction: 'value-invalid',
         globalShortcut: 'value-invalid',
         hideOnBlur: 'value-invalid',
-        runtimeSource: 'value-invalid',
       },
     })
     await expect(update({ optimizeInstruction: 'x'.repeat(MAX_INSTRUCTION_LENGTH + 1) })).resolves.toEqual({
@@ -275,7 +272,7 @@ describe('createConfigUpdater', () => {
 
   it('rejects unknown fields and non-object patches as a whole', async () => {
     const { update, applied } = updater()
-    for (const patch of [{ libraryDir: '~/p', theme: 'dark' }, null, [], 'patch', 1, Object.create({ hideOnBlur: true }) as unknown]) {
+    for (const patch of [{ libraryDir: '~/p', theme: 'dark' }, { runtimeSource: 'mirror' }, null, [], 'patch', 1, Object.create({ hideOnBlur: true }) as unknown]) {
       const result = await update(patch)
       expect(result.ok, JSON.stringify(patch)).toBe(false)
       expect(result).toMatchObject({ errors: {}, error: { code: 'promptx/internal' } })

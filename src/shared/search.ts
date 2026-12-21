@@ -1,4 +1,4 @@
-// 库列表的搜索、筛选和排序（需求 L-04，技术方案 7.2、D9）。在 Host 上执行，P1 的 Agent 工具复用同一套规则。
+// 库列表的搜索、筛选和排序（需求 L-04，技术方案 7.2、D9）。在小程序主进程里执行，P1 的 Agent 工具复用同一套规则。
 
 import { tagKey } from './library-rules.ts'
 import type { EntryMeta, FolderSel, LibraryScope } from './types.ts'
@@ -63,7 +63,7 @@ function compareByUpdatedThenTitle(a: EntryMeta, b: EntryMeta): number {
 
 /**
  * 去掉结尾的 `/`。路径来自小窗的请求参数，不用 `/\/+$/`：它遇到一长串 `/` 后面跟别的字符时是平方级回溯，
- * 会在 Host 主线程上卡住（审查 SEC-02）。
+ * 会在主线程上卡住（审查 SEC-02）。
  */
 function trimTrailingSlashes(path: string): string {
   let end = path.length

@@ -1,8 +1,8 @@
 // 主进程的 IPC 处理（design-spec 5.3 末段、9「渲染进程越权调用」）。
 //
 // - 每个处理函数先核对 event.sender 就是小窗自己的 webContents，其他来源一律拒绝；
-// - call 只转发 RENDERER_FORWARDED_METHODS 里的方法给 Host（hello 由主进程自己发，ping/shutdown 是 Host 发来的）；
-// - 参数先做类型检查再交给处理函数，Host 收到后还会再校验一遍。
+// - call 只接受 RENDERER_FORWARDED_METHODS 里的方法；
+// - 参数先做类型检查再交给处理函数，处理请求的那一端（data-handlers.ts、host-handlers.ts）还会再校验一遍。
 // 预加载脚本那边也有一份同样的白名单，这里不依赖它：渲染进程被攻破时预加载的检查可以被绕过，主进程这一层不能。
 
 import type { BridgeResult, EntryMetadataFields, Prefs, ResolvedConfig, WindowBounds } from '../../shared/bridge.ts'
@@ -237,7 +237,7 @@ export function registerEntryEditorIpc(
   })
 }
 
-/** 设置窗口的通道（V0.1.6）：只接受设置窗口自己的 webContents；补丁先查类型和字段，Host 再完整校验。 */
+/** 设置窗口的通道（V0.1.6）：只接受设置窗口自己的 webContents；补丁先查类型和字段，之后再完整校验。 */
 export function registerSettingsIpc(ipc: IpcMainLike, getSettings: () => SettingsWindowManager | null): void {
   const trusted = (channel: string, sender: unknown): SettingsWindowManager => {
     const settings = getSettings()
@@ -255,6 +255,9 @@ export function registerSettingsIpc(ipc: IpcMainLike, getSettings: () => Setting
   handle(IPC_CHANNELS.settingsChooseLibraryDir, settings => settings.chooseLibraryDir())
   handle(IPC_CHANNELS.settingsOpenLibraryDir, settings => settings.openLibraryDir())
   handle(IPC_CHANNELS.settingsOpenInDsh, settings => settings.openInDsh())
+  handle(IPC_CHANNELS.settingsSetAutostart, (settings, [enabled]) => (
+    typeof enabled === 'boolean' ? settings.setAutostart(enabled) : { ok: false, error: INVALID }
+  ))
   handle(IPC_CHANNELS.settingsClose, (settings) => {
     settings.close()
   })

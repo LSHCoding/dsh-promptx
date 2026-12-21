@@ -10,7 +10,7 @@ PromptX includes or adapts material from the projects below. Each is used under 
 
 ## dsh-quorfloat
 
-- Used for: the design of the companion process supervisor and the stdio JSON-RPC channel (`src/companion/`, `src/shared/ndjson.ts`), and the macOS focus hand-back approach. Files that adapt its code say so in their header.
+- Used for: the restart policy and heartbeat of the companion connection (`src/companion/connector.ts`), the JSON-RPC channel (`src/shared/ndjson.ts`, `src/shared/rpc.ts`), and the macOS focus hand-back approach. Files that adapt its code say so in their header.
 - Source: <https://github.com/Azetus/dsh-quorfloat>
 - License: MIT, Copyright (c) 2026 Azetus
 
@@ -25,6 +25,14 @@ PromptX includes or adapts material from the projects below. Each is used under 
 - Used for: the tsdown configuration that builds the Host and the Client module (`tsdown.config.ts`).
 - Source: <https://github.com/kun2-5code/dsh-plugin-template>
 - License: MIT, Copyright (c) 2026 dsh-plugin-template authors
+
+## Bundled in the companion main process
+
+`lib/app/main.cjs` bundles `withFileLock` from the following packages of DeepSeek Harness (<https://github.com/deepseek-ai/deepseek-harness>). The MIT license text at the end of this file applies to each of them.
+
+| Packages | Copyright notice |
+| --- | --- |
+| @deepseek-ai/dsh-atomic-write 0.3.0-rc.1, @deepseek-ai/dsh-error 0.3.0-rc.1 | Copyright (c) 2026 DeepSeek |
 
 ## Bundled in the companion window
 

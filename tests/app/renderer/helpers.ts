@@ -72,7 +72,7 @@ export function config(overrides: Partial<ResolvedConfig> = {}): ResolvedConfig 
     locale: 'zh',
     theme: 'light',
     libraryDir: LIBRARY_DIR,
-    profile: 'test',
+    dsh: { id: 1, profile: 'test' },
     resolvedLocale: 'zh',
     resolvedTheme: 'light',
     ...overrides,
@@ -179,6 +179,7 @@ export class FakeBridge implements PromptxBridge {
     chooseLibraryDir: vi.fn<PromptxBridge['settings']['chooseLibraryDir']>(async () => ok(null)),
     openLibraryDir: vi.fn<PromptxBridge['settings']['openLibraryDir']>(async () => ok(null)),
     openInDsh: vi.fn<PromptxBridge['settings']['openInDsh']>(async () => ok({ navigated: false })),
+    setAutostart: vi.fn<PromptxBridge['settings']['setAutostart']>(async () => ok(null)),
     setRecording: vi.fn<PromptxBridge['settings']['setRecording']>(),
     close: vi.fn<PromptxBridge['settings']['close']>(async () => {}),
   }

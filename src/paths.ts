@@ -13,6 +13,8 @@ export interface PromptxPaths {
   defaultLibrary: string
   /** 运行时目录 `<dsh>/promptx/runtime` */
   runtime: string
+  /** 小程序安装副本的上级目录 `<dsh>/promptx/app` */
+  app: string
   /** 小程序偏好 `<dsh>/promptx/prefs.json` */
   prefs: string
   /** 小程序日志目录 `<dsh>/promptx/logs` */
@@ -39,10 +41,16 @@ export function promptxPaths(dshHome: string): PromptxPaths {
     root,
     defaultLibrary: join(root, 'library'),
     runtime: join(root, 'runtime'),
+    app: join(root, 'app'),
     prefs: join(root, 'prefs.json'),
     logs: join(root, 'logs'),
     electronData: join(root, 'electron'),
   }
+}
+
+/** 草稿文件：main 是主窗口的，entry 是独立条目编辑器的。 */
+export function draftPath(root: string, scope: 'main' | 'entry'): string {
+  return join(root, 'drafts', `${scope}.json`)
 }
 
 /** `~` 和 `~/…`（Windows 上也认 `~\…`）展开成用户主目录。 */

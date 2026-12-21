@@ -237,7 +237,7 @@ export const zh = {
   'library.scope.favorites': '收藏',
   'library.tagLabel': '标签',
   'library.allTags': '全部标签',
-  // 新建 Prompt 提取不到标题时用的占位标题（L-08）。Host 组装库服务时按界面语言取这一条（LibraryServiceOptions.untitledTitle）。
+  // 新建 Prompt 提取不到标题时用的占位标题（L-08）。app/main/backend.ts 组装库服务时按界面语言取这一条（LibraryServiceOptions.untitledTitle）。
   'library.untitled': '未命名 Prompt',
   'library.empty': '还没有保存的 Prompt',
   'library.countOne': '{count} 个 Prompt',
@@ -421,7 +421,7 @@ export const zh = {
   'error.promptx/companion/exited': '小窗意外退出',
   'error.promptx/companion/heartbeat-lost': '小窗没有响应',
   'error.promptx/companion/renderer-gone': '小窗界面崩溃',
-  'error.promptx/instance/duplicate': '另一个 dsh 进程已在为这个 profile 运行 PromptX',
+  'error.promptx/dsh/offline': '需要先打开 DeepSeek Harness',
   'error.promptx/internal': '内部错误',
   'error.promptx/channel/closed': '与插件的连接已断开',
   'error.promptx/channel/timeout': '请求超时',

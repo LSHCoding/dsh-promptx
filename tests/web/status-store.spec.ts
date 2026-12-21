@@ -85,9 +85,9 @@ describe('StatusStore: long poll', () => {
     const store = new StatusStore(pieces(), { now: clock().now })
     const since = store.seq
     const polls = [store.waitForChange(since), store.waitForChange(since, undefined, 25_000, 'page-a'), store.waitForChange(since)]
-    store.patch({ instance: 'duplicate' })
+    store.patch({ platform: 'linux' })
     const results = await Promise.all(polls)
-    expect(results.map(status => status.instance)).toEqual(['duplicate', 'duplicate', 'duplicate'])
+    expect(results.map(status => status.platform)).toEqual(['linux', 'linux', 'linux'])
   })
 
   it('answers with the unchanged state after the timeout and leaves no timer behind', async () => {

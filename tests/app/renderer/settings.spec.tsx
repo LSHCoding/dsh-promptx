@@ -24,7 +24,7 @@ function data(overrides: Partial<SettingsData['config']> = {}): SettingsData {
     config: {
       libraryDir: '', confirmDelete: true, convertMiddleDot: true, convertYen: true, optimizeInstruction: '', globalShortcut: 'Control+P',
       shortcutLibrary: 'CommandOrControl+L', shortcutSave: 'CommandOrControl+S', shortcutOptimize: 'CommandOrControl+Shift+O',
-      shortcutClear: '', shortcutChat: '', shortcutSettings: '', shortcutClose: 'Escape', hideOnBlur: false, runtimeSource: 'auto',
+      shortcutClear: '', shortcutChat: '', shortcutSettings: '', shortcutClose: 'Escape', hideOnBlur: false,
       ...overrides,
     },
     effectiveLibraryDir: '/Users/me/.dsh/promptx/library',
@@ -33,8 +33,7 @@ function data(overrides: Partial<SettingsData['config']> = {}): SettingsData {
     defaultInstruction: { zh: '默认优化指令', en: 'Default instruction' },
     platform: 'darwin',
     hostVersion: '0.1.6',
-    profile: 'promptx-dev',
-    runtime: { version: '44.10.2', source: 'mirror' },
+    runtime: { version: '44.10.2' },
   }
 }
 
@@ -44,6 +43,7 @@ function snapshot(overrides: Partial<SettingsSnapshot> = {}, section: { seq: num
     error: null,
     shortcut: { accelerator: 'Control+P', registered: true },
     electronVersion: '44.10.2',
+    autostart: { supported: true, enabled: false },
     config: config(),
     section,
     ...overrides,
@@ -343,7 +343,7 @@ describe('SettingsApp', () => {
     expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('关于')
     expect(screen.getByText('0.1.6')).toBeTruthy()
     expect(screen.getByText('Electron 44.10.2')).toBeTruthy()
-    expect(screen.getByText('promptx-dev')).toBeTruthy()
+    expect(screen.getByText('test')).toBeTruthy()
     // 上下方向键在分区之间移动。
     fireEvent.keyDown(within(nav).getByRole('button', { name: '关于' }), { key: 'ArrowUp' })
     expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('优化')

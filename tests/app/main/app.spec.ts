@@ -1,18 +1,23 @@
-// CompanionApp 的集成测试：假平台 + 真实协议（帧编解码和 RpcPeer 跑在两条管道上）+ 假界面。
-// 覆盖启动顺序、配置与外观、窗口与快捷键、IPC、退出前写回草稿、渲染进程崩溃、冒烟和端到端模式。
+// CompanionApp 的集成测试：假平台 + 真实的数据层（临时数据目录）+ 真实的 socket 服务端（FakeHost 用 Host 的连接代码连上来）+ 假界面。
+// 覆盖启动顺序、单实例、配置与外观、dsh 连上和断开、窗口与快捷键、IPC、退出前写完草稿、渲染进程崩溃、冒烟和端到端模式。
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { CompanionApp, type CompanionTimings } from '../../../src/app/main/app.ts'
+import { CompanionApp, relaunchArgs, type CompanionTimings } from '../../../src/app/main/app.ts'
+import { companionPaths, type CompanionPaths } from '../../../src/app/main/args.ts'
 import { IPC_CHANNELS } from '../../../src/app/main/channels.ts'
-import { companionPaths, type CompanionEnv, type CompanionPaths } from '../../../src/app/main/env.ts'
+import { SettingsWindowManager } from '../../../src/app/main/settings-window.ts'
 import { physicalShortcutKey, shortcutLockPath } from '../../../src/app/main/shortcut-lock.ts'
 import type { EntryEditorSnapshot, ResolvedConfig, SettingsSnapshot } from '../../../src/shared/bridge.ts'
+import { readDiscovery, runFiles } from '../../../src/local/discovery.ts'
+import { settingsPath } from '../../../src/settings/store.ts'
 import { PromptxError } from '../../../src/shared/errors.ts'
 import { initialWindowBounds } from '../../../src/shared/layout.ts'
-import { PROTOCOL_VERSION, RPC_ERROR, type E2eResult, type HelloResult } from '../../../src/shared/protocol.ts'
-import type { CompanionStatus, ConfigUpdateResult, LibraryReadResult, SettingsData } from '../../../src/shared/types.ts'
+import { RPC_ERROR, type CompanionLaunch, type CompanionMode, type E2eResult } from '../../../src/shared/protocol.ts'
+import type { AppConfig, CompanionSettings, CompanionStatus, DraftRecord, HostState, SettingsData } from '../../../src/shared/types.ts'
+import { shortTempParent } from '../../companion/helpers.ts'
+import { DEFAULT_APP_CONFIG } from '../../fixtures/app-config.ts'
 import {
   BASE_CONFIG,
   FakeHost,
@@ -27,14 +32,11 @@ import {
 import { MemoryLogger, trapProcessErrors, useTempDir } from './helpers.ts'
 
 trapProcessErrors()
-const tempDir = useTempDir('app')
+const tempDir = useTempDir('app', shortTempParent())
 
 const FAST: Partial<CompanionTimings> = {
-  helloTimeoutMs: 2000,
   flushMs: 300,
   signalFlushMs: 100,
-  replyWriteMs: 100,
-  parentCheckMs: 30,
   heldRetryMs: 30,
   settingsToastMs: 60,
   smokeWaitMs: 500,
@@ -47,21 +49,31 @@ const SENTINEL = 'PROMPTX_SENTINEL_写作助手'
 interface Harness {
   app: CompanionApp
   platform: FakePlatform
+  /** 连上来的 dsh；start() 之后还没有，用 connect() 连。 */
   host: FakeHost
   logger: MemoryLogger
+  root: string
   paths: CompanionPaths
+  /** 取锁、放锁的次数。 */
+  locks: { taken: number; released: number; lose: () => void }
 }
 
 interface StartOptions {
   platform?: FakePlatformOptions
-  hello?: Partial<Omit<HelloResult, 'protocol'>> & { protocol?: number }
+  mode?: CompanionMode
+  launch?: CompanionLaunch
   timings?: Partial<CompanionTimings>
-  parentPid?: number | null
+  /** 启动前写好的 settings.json 里和默认值不同的部分。 */
+  config?: Partial<AppConfig>
+  dsh?: Partial<HostState>
   /** 启动前写好的 prefs.json 内容。 */
   prefs?: unknown
+  /** 单实例锁已经被别人拿着。 */
+  locked?: boolean
 }
 
 const running: Harness[] = []
+const hosts: FakeHost[] = []
 
 // 记下测试期间创建的计时器：小程序退出后不能留下任何还在跑的 interval 或没到期的 timeout。
 const pendingTimers = new Set<unknown>()
@@ -101,7 +113,7 @@ afterEach(async () => {
   try {
     for (const harness of running.splice(0)) {
       if (harness.platform.exitCode === null) await harness.app.shutdown('test-end', 0, null)
-      harness.host.close()
+      for (const host of hosts.splice(0)) host.close()
     }
     // 退出时排下的 setTimeout(0)、管道写完的回调都在这一小段时间里结束。
     await sleep(20)
@@ -111,54 +123,77 @@ afterEach(async () => {
   }
 })
 
-function start(options: StartOptions = {}): Harness {
+type Started = Omit<Harness, 'host'>
+
+function start(options: StartOptions = {}): Started {
   const platform = new FakePlatform(options.platform)
-  const host = new FakeHost(options.hello)
   const logger = new MemoryLogger()
-  const env: CompanionEnv = {
-    dataDir: join(tempDir(), 'promptx'),
-    profile: 'promptx-dev',
-    profileHash: 'abcdef0123456789',
-    parentPid: options.parentPid === undefined ? null : options.parentPid,
+  const root = join(tempDir(), 'dsh', 'promptx')
+  const paths = companionPaths(root)
+  mkdirSync(root, { recursive: true })
+  if (options.prefs !== undefined) writeFileSync(paths.prefs, JSON.stringify(options.prefs))
+  if (!existsSync(settingsPath(root))) {
+    const config = { ...DEFAULT_APP_CONFIG, ...options.config }
+    writeFileSync(settingsPath(root), JSON.stringify({ version: 1, config, dsh: options.dsh ?? {} }))
   }
-  const paths = companionPaths(env)
-  if (options.prefs !== undefined) {
-    mkdirSync(env.dataDir, { recursive: true })
-    writeFileSync(paths.prefs, JSON.stringify(options.prefs))
-  }
+  const locks = { taken: 0, released: 0, lose: () => {} }
   const app = new CompanionApp({
     platform,
-    env,
+    args: { root, mode: options.mode ?? 'normal', launch: options.launch ?? 'host' },
     paths,
+    build: { version: '0.1.10', build: 'aaaaaaaaaaaa' },
+    appDir: '/lib/app',
     logger,
-    input: host.toCompanion,
-    output: host.fromCompanion,
+    acquireLocks: (onLost) => {
+      if (options.locked === true) return Promise.resolve(null)
+      locks.taken++
+      locks.lose = onLost
+      return Promise.resolve({
+        release: () => {
+          locks.released++
+          return Promise.resolve()
+        },
+      })
+    },
+    home: tempDir(),
     timings: { ...FAST, ...options.timings },
   })
   app.start()
-  const harness = { app, platform, host, logger, paths }
-  running.push(harness)
+  const harness = { app, platform, logger, root, paths, locks }
+  running.push(harness as Harness)
   return harness
 }
 
-function entryForEditing(): LibraryReadResult {
-  return {
-    entry: {
-      relPath: 'a.md', folder: '', id: 'a', title: 'A', tags: [], favorite: false,
-      updatedAt: 0, createdAt: null, status: 'ok', hasFrontMatter: true,
-    },
-    body: '原条目', version: { sha256: 'original', size: 3 },
-  }
+async function connect(harness: Started, profile?: string): Promise<FakeHost> {
+  const host = await FakeHost.connect(harness.root, profile)
+  hosts.push(host)
+  return host
 }
 
-/** 启动、ready、等窗口建好并上报过快捷键状态。 */
+const ENTRY = '---\nid: a\ntitle: A\ntags: []\nfavorite: false\ncreated: 2026-11-08T00:00:00Z\nupdated: 2026-11-08T00:00:00Z\n---\n\n原条目'
+
+/** 往默认库里放一条 a.md。 */
+function writeEntry(root: string, name = 'a.md'): string {
+  const file = join(root, 'library', name)
+  mkdirSync(join(root, 'library'), { recursive: true })
+  writeFileSync(file, ENTRY)
+  return file
+}
+
+function storedDraft(root: string, scope: 'main' | 'entry' = 'main'): DraftRecord | null {
+  const file = join(root, 'drafts', `${scope}.json`)
+  return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) as DraftRecord : null
+}
+
+/** 启动、ready、等窗口建好，连上一个 dsh 并收到快捷键状态。 */
 async function boot(options: StartOptions = {}): Promise<Harness & { renderer: FakeRenderer }> {
   const harness = start(options)
-  await until(() => harness.host.hello !== null, 2000, 'hello')
   harness.platform.ready()
-  await until(() => harness.platform.windows.length === 1 && harness.host.of('status').length > 0, 2000, 'boot')
+  await until(() => harness.platform.windows.length >= 1, 2000, 'window')
   const renderer = new FakeRenderer(harness.platform)
-  return { ...harness, renderer }
+  const host = await connect(harness)
+  await until(() => host.of('status').length > 0, 2000, 'boot')
+  return { ...harness, host, renderer }
 }
 
 function statuses(host: FakeHost): CompanionStatus[] {
@@ -166,17 +201,57 @@ function statuses(host: FakeHost): CompanionStatus[] {
 }
 
 describe('startup order (design-spec 5.3, 5.4)', () => {
-  it('sends hello right away, before app ready and before any window', async () => {
-    const { host, platform, app } = start()
-    await until(() => host.hello !== null, 2000, 'hello')
-    expect(host.hello).toEqual({ protocol: PROTOCOL_VERSION, appVersion: '0.1.0', electron: '44.10.2', platform: 'darwin', arch: 'arm64' })
-    expect(platform.windows).toHaveLength(0)
-    expect(platform.calls).toEqual([])
-    await until(() => app.mode !== null, 2000, 'hello reply')
-    expect(app.mode).toBe('normal')
-    // 配置早到了也只记下：nativeTheme、系统语言在 ready 之前不保证可用。
-    expect(platform.appearanceBeforeReady).toBe(false)
-    expect(app.config).toBeNull()
+  it('opens the endpoint before app ready and before any window, and only records what dsh reports', async () => {
+    const harness = start()
+    const host = await connect(harness)
+    host.state({ theme: 'dark' })
+    await until(() => (JSON.parse(readFileSync(settingsPath(harness.root), 'utf8')) as { dsh: HostState }).dsh.theme === 'dark', 2000, 'stored dsh state')
+    expect(harness.platform.windows).toHaveLength(0)
+    expect(harness.platform.calls).toEqual([])
+    // 外观早到了也只记下：nativeTheme、系统语言在 ready 之前不保证可用。
+    expect(harness.platform.appearanceBeforeReady).toBe(false)
+    expect(harness.app.config).toBeNull()
+    expect(host.connection.app).toMatchObject({
+      pid: 4242, appVersion: '0.1.10', build: 'aaaaaaaaaaaa', electron: '44.10.2', appDir: '/lib/app',
+      settings: { config: DEFAULT_APP_CONFIG, effectiveLibraryDir: join(harness.root, 'library') },
+    })
+  })
+
+  it('works without any dsh: window, shortcut, tray, drafts and library', async () => {
+    const { platform, root } = start()
+    platform.ready()
+    await until(() => platform.windows.length === 1 && platform.shortcuts.registered.size === 1, 2000, 'boot')
+    const renderer = new FakeRenderer(platform)
+    await expect(renderer.call('draft.load', {})).resolves.toEqual({ ok: true, value: { record: null } })
+    await expect(renderer.call('draft.save', { text: '没有 dsh', selection: null, binding: null })).resolves.toMatchObject({ ok: true })
+    expect(storedDraft(root)?.text).toBe('没有 dsh')
+    await expect(renderer.call('library.save', { text: '# 标题\n\n正文', binding: null, folder: null, mode: 'normal', requestId: 'r1' }))
+      .resolves.toMatchObject({ ok: true, value: { kind: 'saved', created: true } })
+    expect(await renderer.invoke(IPC_CHANNELS.getConfig)).toMatchObject({ dsh: null })
+  })
+
+  it('leaves without touching any file when another companion already runs', async () => {
+    const harness = start({ locked: true, prefs: { version: 1, editorWidth: 600, window: { x: 0, y: 0, width: 900, height: 500 } } })
+    harness.platform.ready()
+    await expect(harness.platform.exited).resolves.toBe(0)
+    await sleep(20)
+    expect(harness.platform.windows).toHaveLength(0)
+    expect(readdirSync(harness.root).sort()).toEqual(['prefs.json', 'settings.json'])
+    expect(harness.platform.shortcuts.calls).toEqual([])
+  })
+
+  it('exits with code 1 when the locks cannot be taken at all', async () => {
+    const root = join(tempDir(), 'dsh', 'promptx')
+    const platform = new FakePlatform()
+    const logger = new MemoryLogger()
+    const app = new CompanionApp({
+      platform, args: { root, mode: 'normal', launch: 'host' }, paths: companionPaths(root),
+      build: { version: '0.1.10', build: 'aaaaaaaaaaaa' }, appDir: '/lib/app', logger,
+      acquireLocks: () => Promise.reject(Object.assign(new Error('EACCES: /private/path'), { code: 'EACCES' })),
+    })
+    app.start()
+    await expect(platform.exited).resolves.toBe(1)
+    expect(logger.find('start.failed')?.fields).toEqual({ error: 'Error:EACCES' })
   })
 
   it('on ready becomes an accessory app with only an Edit menu, creates the hidden window, the tray and the shortcut', async () => {
@@ -194,8 +269,9 @@ describe('startup order (design-spec 5.3, 5.4)', () => {
     const harness = start()
     harness.platform.trayFails = true
     harness.platform.ready()
-    await until(() => statuses(harness.host).some(status => status.shortcut?.registered === true), 2000, 'status')
-    expect(harness.host.lastStatus()).toMatchObject({ tray: false })
+    const host = await connect(harness)
+    await until(() => statuses(host).some(status => status.shortcut?.registered === true), 2000, 'status')
+    expect(host.lastStatus()).toMatchObject({ tray: false })
     expect(harness.logger.events('warn')).toContain('tray.failed')
     expect(harness.platform.exitCode).toBeNull()
   })
@@ -208,20 +284,55 @@ describe('startup order (design-spec 5.3, 5.4)', () => {
     expect(harness.logger.events('error')).toContain('boot.window-failed')
   })
 
-  it('exits with code 1 without a window when the Host speaks another protocol version', async () => {
-    const harness = start({ hello: { protocol: PROTOCOL_VERSION + 1 } })
-    await expect(harness.platform.exited).resolves.toBe(1)
-    expect(harness.platform.windows).toHaveLength(0)
-    expect(harness.logger.find('hello.failed')?.fields).toEqual({ error: 'promptx/companion/protocol-mismatch' })
+  it('shows the window once it exists when the user opened the launcher, and stays hidden otherwise', async () => {
+    const opened = start({ launch: 'launcher' })
+    await sleep(20)
+    expect(opened.platform.windows).toHaveLength(0)
+    opened.platform.ready()
+    await until(() => opened.platform.windows[0]?.visible === true, 2000, 'shown')
+    for (const launch of ['host', 'autostart'] as const) {
+      const hidden = start({ launch })
+      hidden.platform.ready()
+      await until(() => hidden.platform.tray !== null, 2000, 'boot')
+      await sleep(20)
+      expect(hidden.platform.window.visible).toBe(false)
+    }
+  })
+
+  it('shows the running window when the launcher is opened again, but not for a dsh or login launch', async () => {
+    const { platform } = await boot()
+    platform.secondInstance(['Electron', '/lib/app', '--promptx-companion=/x', '--promptx-launch=host'])
+    platform.secondInstance(['Electron', '/lib/app', '--promptx-companion=/x', '--promptx-launch=autostart'])
+    expect(platform.window.visible).toBe(false)
+    platform.secondInstance(['Electron', '/lib/app', '--promptx-companion=/x', '--promptx-launch=launcher'])
+    expect(platform.window.visible).toBe(true)
+    platform.window.hide()
+    platform.activate()
+    expect(platform.window.visible).toBe(true)
+  })
+
+  it('gives up at once, without writing, when another companion took its lock over', async () => {
+    const { platform, renderer, locks, root, host } = await boot()
+    renderer.text = 'stale'
+    renderer.ready()
+    locks.lose()
+    await expect(platform.exited).resolves.toBe(1)
+    await sleep(20)
+    expect(storedDraft(root)).toBeNull()
+    expect(renderer.events('flush')).toEqual([])
+    await until(() => host.bye !== undefined, 2000, 'disconnect')
+    expect(host.bye).toBeNull()
   })
 })
 
 describe('configuration and appearance (S-03)', () => {
   it('sends the renderer a resolved config that follows the system for language and theme', async () => {
-    const { platform, renderer } = await boot({ platform: { languages: ['zh-Hans-CN', 'en-US'], dark: true } })
+    const { platform, renderer, root } = await boot({ platform: { languages: ['zh-Hans-CN', 'en-US'], dark: true } })
     expect(platform.window.options.backgroundColor).toBe('#151517')
     const config = await renderer.invoke(IPC_CHANNELS.getConfig) as ResolvedConfig
-    expect(config).toEqual({ ...BASE_CONFIG, resolvedLocale: 'zh', resolvedTheme: 'dark' })
+    expect(config).toEqual({
+      ...BASE_CONFIG, libraryDir: join(root, 'library'), dsh: { id: 1, profile: 'promptx-dev' }, resolvedLocale: 'zh', resolvedTheme: 'dark',
+    })
   })
 
   it('relays input conversion switches to the mounted renderer without restarting the window', async () => {
@@ -229,7 +340,7 @@ describe('configuration and appearance (S-03)', () => {
     expect(await renderer.invoke(IPC_CHANNELS.getConfig)).toMatchObject({ convertMiddleDot: true, convertYen: true })
     const window = platform.window
     renderer.received.length = 0
-    host.peer.notify('config', { ...BASE_CONFIG, convertMiddleDot: false, convertYen: false })
+    await host.peer.request('settings.update', { patch: { convertMiddleDot: false, convertYen: false } })
     await until(() => renderer.events('config').length === 1, 2000, 'input conversion config')
     expect(renderer.events('config')[0]).toMatchObject({ convertMiddleDot: false, convertYen: false })
     expect(platform.window).toBe(window)
@@ -239,7 +350,9 @@ describe('configuration and appearance (S-03)', () => {
 
   it('re-sends the config when the system theme changes, and only then', async () => {
     const { platform, host, renderer } = await boot({ platform: { dark: true } })
-    host.peer.notify('config', { ...BASE_CONFIG })
+    await renderer.idle()
+    renderer.received.length = 0
+    host.state({})
     await sleep(20)
     expect(renderer.events('config')).toEqual([])
     platform.dark = false
@@ -253,6 +366,8 @@ describe('configuration and appearance (S-03)', () => {
 
   it('picks up a changed system language at the latest on the next show (S-03)', async () => {
     const { platform, renderer } = await boot()
+    await renderer.idle()
+    renderer.received.length = 0
     platform.languages = ['zh-TW']
     platform.shortcuts.press('Control+P')
     await until(() => renderer.events('config').length === 1, 2000, 'config event')
@@ -264,55 +379,180 @@ describe('configuration and appearance (S-03)', () => {
 
   it('applies an explicit dsh theme to nativeTheme and to the resolved config', async () => {
     const { platform, host, renderer } = await boot()
-    host.peer.notify('config', { ...BASE_CONFIG, theme: 'dark', locale: 'en' })
-    await until(() => renderer.events('config').length === 1, 2000, 'config event')
-    expect(platform.themeSource).toBe('dark')
-    expect(renderer.events('config')[0]).toMatchObject({ theme: 'dark', resolvedTheme: 'dark', resolvedLocale: 'en' })
+    host.state({ theme: 'dark', locale: 'en' })
+    await until(() => platform.themeSource === 'dark', 2000, 'theme')
+    await until(() => (renderer.events('config').at(-1) as ResolvedConfig | undefined)?.theme === 'dark', 2000, 'config event')
+    expect(renderer.events('config').at(-1)).toMatchObject({ theme: 'dark', resolvedTheme: 'dark', resolvedLocale: 'en' })
     expect(platform.window.background).toBe('#151517')
   })
 
-  it('rebinds the shortcut live when the Host pushes a new combination (S-01, S-02)', async () => {
+  it('rebinds the shortcut live when the dsh page saves a new combination (S-01, S-02)', async () => {
     const { platform, host } = await boot()
-    host.peer.notify('config', { ...BASE_CONFIG, globalShortcut: 'Control+Alt+Shift+F9' })
+    await host.peer.request('settings.update', { patch: { globalShortcut: 'Control+Alt+Shift+F9' } })
     await until(() => (host.lastStatus() as CompanionStatus).shortcut?.accelerator === 'Control+Alt+Shift+F9', 2000, 'rebind')
     expect([...platform.shortcuts.registered.keys()]).toEqual(['Control+Alt+Shift+F9'])
     expect(platform.shortcuts.calls).toEqual(['register Control+P', 'unregister Control+P', 'register Control+Alt+Shift+F9'])
   })
 
-  it('ignores a config notification that is not an object', async () => {
-    const { platform, host, logger } = await boot()
-    host.peer.notify('config', 'nonsense' as never)
-    await until(() => logger.events('warn').includes('config.invalid'), 2000, 'warning')
-    expect([...platform.shortcuts.registered.keys()]).toEqual(['Control+P'])
-  })
-
   it('reports status only after boot, with the resolved locale, and again whenever the locale changes (F5)', async () => {
     const harness = start({ platform: { languages: ['zh-Hans-CN'] } })
-    await until(() => harness.app.mode !== null, 2000, 'hello reply')
+    const host = await connect(harness)
     await sleep(20)
-    // 握手完成了，但 app ready 之前还没有托盘和快捷键，系统语言也不保证读得到：不报。
-    expect(statuses(harness.host)).toEqual([])
+    // 连上了，但 app ready 之前还没有托盘和快捷键，系统语言也不保证读得到：不报。
+    expect(statuses(host)).toEqual([])
     harness.platform.ready()
-    await until(() => statuses(harness.host).length > 0, 2000, 'first status')
-    expect(harness.host.lastStatus()).toMatchObject({ locale: 'zh' })
+    await until(() => statuses(host).length > 0, 2000, 'first status')
+    expect(host.lastStatus()).toMatchObject({ locale: 'zh' })
     // dsh 的语言设置改了。
-    harness.host.peer.notify('config', { ...BASE_CONFIG, locale: 'en' })
-    await until(() => (harness.host.lastStatus() as CompanionStatus).locale === 'en', 2000, 'en status')
+    host.state({ locale: 'en' })
+    await until(() => (host.lastStatus() as CompanionStatus).locale === 'en', 2000, 'en status')
     // 跟随系统时，系统语言改了，下一次呼出时核对出来，也要报。
-    harness.host.peer.notify('config', { ...BASE_CONFIG, locale: null })
-    await until(() => (harness.host.lastStatus() as CompanionStatus).locale === 'zh', 2000, 'zh status')
+    host.state({ locale: null })
+    await until(() => (host.lastStatus() as CompanionStatus).locale === 'zh', 2000, 'zh status')
     harness.platform.languages = ['en-GB']
     harness.platform.shortcuts.press('Control+P')
-    await until(() => (harness.host.lastStatus() as CompanionStatus).locale === 'en', 2000, 'system language status')
+    await until(() => (host.lastStatus() as CompanionStatus).locale === 'en', 2000, 'system language status')
   })
 
   it('rebuilds the tray menu in the new language', async () => {
-    const { platform, host } = await boot({ hello: { config: { ...BASE_CONFIG, locale: 'en' } } })
+    const { platform, host } = await boot({ dsh: { locale: 'en' } })
     await until(() => platform.tray?.statusLine().startsWith('● Running') === true, 2000, 'english tray')
-    host.peer.notify('config', { ...BASE_CONFIG, locale: 'zh' })
+    host.state({ locale: 'zh' })
     await until(() => platform.tray?.statusLine().startsWith('● 运行中') === true, 2000, 'chinese tray')
     expect(platform.tray?.statusLine()).toBe('● 运行中 · 全局快捷键已生效 · 运行时 44.10.2')
-    expect(JSON.stringify(platform.tray?.last)).not.toMatch(/quit|退出/i)
+  })
+
+  it('keeps the last language and theme of dsh while dsh is closed, also after a restart', async () => {
+    const first = await boot()
+    first.host.state({ locale: 'zh', theme: 'dark' })
+    await until(() => first.platform.themeSource === 'dark', 2000, 'theme')
+    first.host.close()
+    await until(() => first.app.config?.dsh === null, 2000, 'offline')
+    expect(first.app.config).toMatchObject({ locale: 'zh', theme: 'dark' })
+    await first.app.shutdown('test', 0, null)
+    const second = start()
+    second.platform.ready()
+    await until(() => second.platform.windows.length === 1, 2000, 'second boot')
+    expect(second.platform.window.options.backgroundColor).toBe('#151517')
+    expect(second.app.config).toMatchObject({ resolvedLocale: 'zh', resolvedTheme: 'dark' })
+  })
+})
+
+describe('dsh coming and going (V0.1.10 design-spec 4.6)', () => {
+  it('tells the renderer which dsh is current, with a new id for every change', async () => {
+    const harness = start()
+    harness.platform.ready()
+    await until(() => harness.platform.windows.length === 1, 2000, 'window')
+    const renderer = new FakeRenderer(harness.platform)
+    const current = async () => (await renderer.invoke(IPC_CHANNELS.getConfig) as ResolvedConfig).dsh
+    expect(await current()).toBeNull()
+    const work = await connect(harness, 'work')
+    await until(() => harness.app.config?.dsh?.id === 1, 2000, 'first')
+    expect(await current()).toEqual({ id: 1, profile: 'work' })
+    const home = await connect(harness, 'home')
+    await sleep(20)
+    expect(await current()).toEqual({ id: 1, profile: 'work' })
+    work.close()
+    await until(() => harness.app.config?.dsh?.id === 2, 2000, 'handover')
+    expect(await current()).toEqual({ id: 2, profile: 'home' })
+    home.close()
+    await until(() => harness.app.config?.dsh === null, 2000, 'none')
+    await renderer.idle()
+    await until(() => renderer.events('config').length === 3, 2000, 'config events')
+    expect(renderer.events('config').map(config => (config as ResolvedConfig).dsh)).toEqual([
+      { id: 1, profile: 'work' }, { id: 2, profile: 'home' }, null,
+    ])
+    // 窗口、托盘、快捷键都不受影响。
+    expect(harness.platform.windows).toHaveLength(1)
+    expect(harness.platform.shortcuts.calls).toEqual(['register Control+P'])
+    expect(harness.platform.exitCode).toBeNull()
+  })
+
+  it('answers agent requests with promptx/dsh/offline while no dsh is connected, and forwards them to the current one', async () => {
+    const { host, renderer, app } = await boot()
+    const texts: string[] = []
+    host.peer.handle('library.suggestMetadata', ({ text }) => {
+      texts.push(text)
+      return { metadata: null }
+    })
+    host.peer.handle('optimize.state', () => ({ session: null }))
+    host.peer.handle('optimize.start', () => {
+      throw new PromptxError('promptx/optimize/no-model')
+    })
+    await expect(renderer.call('library.suggestMetadata', { text: '正文' })).resolves.toEqual({ ok: true, value: { metadata: null } })
+    await expect(renderer.call('optimize.state', {})).resolves.toEqual({ ok: true, value: { session: null } })
+    await expect(renderer.call('optimize.start', { text: 'x' })).resolves.toEqual({ ok: false, error: { code: 'promptx/optimize/no-model' } })
+    expect(texts).toEqual(['正文'])
+    host.close()
+    await until(() => app.config?.dsh === null, 2000, 'offline')
+    for (const method of ['library.suggestMetadata', 'optimize.start', 'optimize.state', 'optimize.clear']) {
+      await expect(renderer.call(method, { text: 'x' })).resolves.toEqual({ ok: false, error: { code: 'promptx/dsh/offline' } })
+    }
+    // 不用 dsh 的请求照常。
+    await expect(renderer.call('library.folders', { libraryDir: app.config?.libraryDir })).resolves.toMatchObject({ ok: true })
+  })
+
+  it('forwards optimize events of the current dsh to the renderer', async () => {
+    const { host, renderer } = await boot()
+    host.peer.notify('optimize.event', { type: 'session', session: null })
+    await until(() => renderer.events('optimize.event').length === 1, 2000, 'event')
+    expect(renderer.events('optimize.event')).toEqual([{ type: 'session', session: null }])
+  })
+
+  it('answers whether a title is taken', async () => {
+    const { host, root } = await boot()
+    writeEntry(root)
+    await expect(host.peer.request('library.hasTitle', { title: 'A' })).resolves.toEqual({ exists: true })
+    await expect(host.peer.request('library.hasTitle', { title: 'B' })).resolves.toEqual({ exists: false })
+  })
+
+  it('tells every dsh about changed settings, whoever changed them', async () => {
+    const harness = await boot()
+    const second = await connect(harness, 'home')
+    await expect(harness.host.peer.request('settings.update', { patch: { convertYen: false } })).resolves.toEqual({ ok: true })
+    await until(() => second.of('settings').length === 1 && harness.host.of('settings').length === 1, 2000, 'settings')
+    expect((second.of('settings')[0] as CompanionSettings).config.convertYen).toBe(false)
+    // runtimeSource 存在 dsh 那边，小程序不认识。
+    await expect(harness.host.peer.request('settings.update', { patch: { runtimeSource: 'mirror' } as never })).resolves.toMatchObject({ ok: false })
+  })
+})
+
+describe('library folder changes', () => {
+  it('drops the index and tells the window before the new configuration arrives', async () => {
+    const { host, renderer, root } = await boot()
+    writeEntry(root)
+    const list = async () => {
+      const result = await renderer.call('library.list', { folder: { kind: 'all' }, scope: 'all', tag: null, query: '', refresh: false })
+      return result.ok ? (result.value as { root: string; entries: { relPath: string }[] }) : null
+    }
+    expect((await list())?.entries.map(entry => entry.relPath)).toEqual(['a.md'])
+    const other = join(tempDir(), 'other library')
+    mkdirSync(other)
+    writeFileSync(join(other, 'b.md'), ENTRY)
+    await renderer.idle()
+    renderer.received.length = 0
+    await expect(host.peer.request('settings.update', { patch: { libraryDir: other } })).resolves.toEqual({ ok: true })
+    // refresh 为 false 也要看到新库的内容：索引已经清掉了。
+    const listed = await list()
+    expect(listed?.root).toBe(other)
+    expect(listed?.entries.map(entry => entry.relPath)).toEqual(['b.md'])
+    await until(() => renderer.events('config').length === 1, 2000, 'config')
+    expect(renderer.received.map(item => item.event)).toEqual(['library.changed', 'config'])
+    expect(renderer.events('library.changed')).toEqual([{ libraryDir: other }])
+    // 别的设置变了不算换库。
+    await host.peer.request('settings.update', { patch: { confirmDelete: false } })
+    await until(() => renderer.events('config').length === 2, 2000, 'second config')
+    expect(renderer.events('library.changed')).toHaveLength(1)
+  })
+
+  it('refuses a folder that dsh uses for skills', async () => {
+    const { host, app } = await boot()
+    const skills = join(tempDir(), 'my skills')
+    host.state({ skillDirs: [skills] })
+    await sleep(20)
+    await expect(host.peer.request('settings.update', { patch: { libraryDir: join(skills, 'prompts') } }))
+      .resolves.toEqual({ ok: false, errors: { libraryDir: 'library-dir-skills' } })
+    expect(app.config?.libraryDir).not.toContain('my skills')
   })
 })
 
@@ -392,8 +632,8 @@ describe('showing and hiding (F-01, F-02, D10)', () => {
   })
 
   it('runs Host window commands and remembers one that came before the window existed', async () => {
-    const harness = start()
-    await until(() => harness.app.mode !== null, 2000, 'hello')
+    const started = start()
+    const harness = { ...started, host: await connect(started) }
     harness.host.peer.notify('window.command', { command: 'show' })
     await sleep(20)
     harness.platform.ready()
@@ -411,9 +651,8 @@ describe('showing and hiding (F-01, F-02, D10)', () => {
   })
 
   it('opens the settings window on the Host settings command, also when it came before the window existed (V0.1.6 追加 3)', async () => {
-    const harness = start()
-    harness.host.peer.handle('settings.get', () => SETTINGS_DATA)
-    await until(() => harness.app.mode !== null, 2000, 'hello')
+    const started = start()
+    const harness = { ...started, host: await connect(started) }
     harness.host.peer.notify('window.command', { command: 'settings' })
     await sleep(20)
     harness.platform.ready()
@@ -439,7 +678,7 @@ describe('showing and hiding (F-01, F-02, D10)', () => {
   })
 
   it('keeps the main window visible after blur with a legacy hideOnBlur setting', async () => {
-    const { platform } = await boot({ hello: { config: { ...BASE_CONFIG, hideOnBlur: true } } })
+    const { platform } = await boot({ config: { hideOnBlur: true } })
     platform.shortcuts.press('Control+P')
     platform.window.blur()
     await sleep(160)
@@ -448,8 +687,8 @@ describe('showing and hiding (F-01, F-02, D10)', () => {
   })
 
   it('子窗切到外部应用时两个窗口保持显示，快捷键收起两个窗口', async () => {
-    const { platform, host, renderer } = await boot({ hello: { config: { ...BASE_CONFIG, hideOnBlur: true } } })
-    host.peer.handle('library.read', entryForEditing)
+    const { platform, renderer, root } = await boot({ config: { hideOnBlur: true } })
+    writeEntry(root)
     platform.shortcuts.press('Control+P')
     await renderer.invoke(IPC_CHANNELS.entryEditorOpen, 'a.md')
     const child = platform.windows[1]
@@ -477,20 +716,17 @@ describe('showing and hiding (F-01, F-02, D10)', () => {
   })
 })
 
-const SETTINGS_DATA: SettingsData = {
-  config: {
-    libraryDir: '', confirmDelete: true, convertMiddleDot: true, convertYen: true, optimizeInstruction: '', globalShortcut: 'Control+P',
-    shortcutLibrary: 'CommandOrControl+L', shortcutSave: 'CommandOrControl+S', shortcutOptimize: 'CommandOrControl+Shift+O',
-    shortcutClear: '', shortcutChat: '', shortcutSettings: '', shortcutClose: 'Escape', hideOnBlur: false, runtimeSource: 'auto',
-  },
-  effectiveLibraryDir: '/Users/me/.dsh/promptx/library',
-  defaultLibraryDir: '/Users/me/.dsh/promptx/library',
-  defaultShortcut: 'Control+P',
-  defaultInstruction: { zh: '默认指令', en: 'Default instruction' },
-  platform: 'darwin',
-  hostVersion: '0.1.6',
-  profile: 'promptx-dev',
-  runtime: { version: '44.10.2', source: 'mirror' },
+function settingsData(root: string, config: Partial<AppConfig> = {}): SettingsData {
+  return {
+    config: { ...DEFAULT_APP_CONFIG, ...config },
+    effectiveLibraryDir: join(root, 'library'),
+    defaultLibraryDir: join(root, 'library'),
+    defaultShortcut: expect.any(String) as string,
+    defaultInstruction: { zh: expect.any(String) as string, en: expect.any(String) as string },
+    platform: process.platform,
+    hostVersion: '0.1.10',
+    runtime: { version: '44.10.2' },
+  }
 }
 
 function settingsWindow(platform: FakePlatform): FakeWindow {
@@ -510,14 +746,13 @@ function lastSnapshot(window: FakeWindow): SettingsSnapshot {
 }
 
 describe('tray menu (F-05)', () => {
-  it('shows, hides, resets the position, opens settings and asks the Host to restart', async () => {
+  it('shows, hides, resets the position, and opens settings', async () => {
     const { platform, host } = await boot()
     let dshRequests = 0
     host.peer.handle('host.openSettings', () => {
       dshRequests++
       return { open: 'dsh://open', navigated: false }
     })
-    host.peer.handle('settings.get', () => SETTINGS_DATA)
     platform.clickTray('toggle')
     expect(platform.window.visible).toBe(true)
     await until(() => platform.tray?.last?.items.some(item => item.kind === 'action' && item.label === 'Hide PromptX') === true, 2000, 'label')
@@ -534,8 +769,36 @@ describe('tray menu (F-05)', () => {
     await sleep(20)
     expect(platform.opened).toEqual([])
     expect(dshRequests).toBe(0)
+  })
+
+  it('restarts by itself after writing the draft, and stays hidden afterwards', async () => {
+    const { platform, renderer, host, root } = await boot({
+      platform: { argv: ['/Electron', '/lib/app', '--promptx-companion=/data', '--promptx-mode=normal', '--promptx-launch=launcher', '--no-sandbox'] },
+    })
+    renderer.text = '重启前的草稿'
+    renderer.ready()
     platform.clickTray('restart')
-    await until(() => host.of('host.restartCompanion').length === 1, 2000, 'restart')
+    await expect(platform.exited).resolves.toBe(0)
+    expect(storedDraft(root)?.text).toBe('重启前的草稿')
+    expect(platform.relaunched).toEqual(['/lib/app', '--promptx-companion=/data', '--promptx-mode=normal', '--no-sandbox', '--promptx-launch=host'])
+    expect(platform.calls.slice(-2)).toEqual(['relaunch', 'exit 0'])
+    await until(() => host.bye !== undefined, 2000, 'bye')
+    expect(host.bye).toBe('restart')
+    expect(relaunchArgs(['/Electron', '/lib/app'])).toEqual(['/lib/app', '--promptx-launch=host'])
+  })
+
+  it('quits for good: the draft is written, dsh is told not to start it again', async () => {
+    const { platform, renderer, host, root, locks } = await boot()
+    renderer.text = '退出前的草稿'
+    renderer.ready()
+    platform.clickTray('quit')
+    await expect(platform.exited).resolves.toBe(0)
+    expect(storedDraft(root)?.text).toBe('退出前的草稿')
+    expect(platform.relaunched).toBeNull()
+    await until(() => host.bye !== undefined, 2000, 'bye')
+    expect(host.bye).toBe('user-quit')
+    expect(readdirSync(runFiles(root).dir)).toEqual([])
+    expect(locks).toMatchObject({ taken: 1, released: 1 })
   })
 
   it('shows the shortcut next to Show/Hide and warns in the first line when it is not active', async () => {
@@ -554,24 +817,28 @@ describe('renderer requests over IPC (5.3, 9)', () => {
     await expect(platform.ipc.invoke({ id: 'devtools' }, IPC_CHANNELS.windowCopyAndHide, 'x')).rejects.toThrow('untrusted sender')
   })
 
-  it('forwards allowed requests to the Host and returns BridgeResults', async () => {
-    const { host, renderer } = await boot()
-    host.peer.handle('draft.load', () => ({ record: null }))
-    host.peer.handle('library.read', () => {
-      throw new PromptxError('promptx/library/not-found')
-    })
+  it('answers data requests itself and returns BridgeResults', async () => {
+    const { renderer } = await boot()
     await expect(renderer.call('draft.load', {})).resolves.toEqual({ ok: true, value: { record: null } })
-    await expect(renderer.call('library.read', { relPath: 'a.md' })).resolves.toEqual({ ok: false, error: { code: 'promptx/library/not-found' } })
-    await expect(renderer.call('hello', {})).resolves.toEqual({ ok: false, error: { code: 'promptx/internal', detail: 'invalid arguments' } })
+    await expect(renderer.call('library.read', { relPath: 'a.md' })).resolves.toMatchObject({ ok: false, error: { code: 'promptx/library/not-found' } })
+    await expect(renderer.call('library.read', { relPath: 5 })).resolves.toEqual({ ok: false, error: { code: 'promptx/internal', detail: 'invalid parameter: relPath' } })
+    for (const method of ['hello', 'settings.update', 'entryDraft.save', 'host.openSettings']) {
+      await expect(renderer.call(method, {})).resolves.toEqual({ ok: false, error: { code: 'promptx/internal', detail: 'invalid arguments' } })
+    }
   })
 
-  it('waits for the handshake before forwarding', async () => {
-    const harness = start()
-    harness.platform.ready()
-    await until(() => harness.platform.windows.length === 1, 2000, 'window')
-    harness.host.peer.handle('draft.load', () => ({ record: null }))
-    const renderer = new FakeRenderer(harness.platform)
-    await expect(renderer.call('draft.load', {})).resolves.toEqual({ ok: true, value: { record: null } })
+  it('never lets an unreadable draft be overwritten, not even on exit', async () => {
+    const root = join(tempDir(), 'dsh', 'promptx')
+    mkdirSync(join(root, 'drafts'), { recursive: true })
+    writeFileSync(join(root, 'drafts', 'main.json'), '{ damaged')
+    const { renderer, platform } = await boot()
+    await expect(renderer.call('draft.load', {})).resolves.toEqual({ ok: false, error: { code: 'promptx/draft/unreadable', detail: 'malformed-medium' } })
+    await expect(renderer.call('draft.save', { text: '', selection: null, binding: null })).resolves.toMatchObject({ ok: false, error: { code: 'promptx/draft/unreadable' } })
+    renderer.text = 'must not be written'
+    renderer.ready()
+    platform.clickTray('quit')
+    await platform.exited
+    expect(readFileSync(join(root, 'drafts', 'main.json'), 'utf8')).toBe('{ damaged')
   })
 
   it('copy-and-hide writes and verifies the clipboard, then hides (F-03)', async () => {
@@ -610,7 +877,6 @@ describe('renderer requests over IPC (5.3, 9)', () => {
       dshRequests++
       return { open: 'dsh://open', navigated: true }
     })
-    host.peer.handle('settings.get', () => SETTINGS_DATA)
     platform.shortcuts.press('Control+P')
     await expect(renderer.invoke(IPC_CHANNELS.windowOpenSettings)).resolves.toEqual({ ok: true, value: null })
     expect(platform.window.visible).toBe(true)
@@ -649,46 +915,37 @@ describe('renderer requests over IPC (5.3, 9)', () => {
 describe('settings window (V0.1.6)', () => {
   async function openSettings(options: StartOptions = {}) {
     const harness = await boot(options)
-    let data: SettingsData = structuredClone(SETTINGS_DATA)
-    const patches: unknown[] = []
-    // RpcPeer 不允许重复登记处理函数：用例要换回复时改这两个变量。
-    let update: (patch: unknown) => ConfigUpdateResult = () => ({ ok: true })
+    // RpcPeer 不允许重复登记处理函数：用例要换回复时改这个变量。
     let dsh: () => { open: string | null; navigated: boolean } = () => ({ open: null, navigated: false })
-    harness.host.peer.handle('settings.get', () => data)
-    harness.host.peer.handle('settings.update', ({ patch }) => {
-      patches.push(patch)
-      return update(patch)
-    })
     harness.host.peer.handle('host.openSettings', () => dsh())
     harness.platform.shortcuts.press('Control+P')
     await expect(harness.renderer.invoke(IPC_CHANNELS.windowOpenSettings)).resolves.toEqual({ ok: true, value: null })
     const child = settingsWindow(harness.platform)
     await until(() => child.sent.some(item => item.event === 'settings.state' && (item.payload as SettingsSnapshot).data !== null), 2000, 'snapshot')
     return {
-      ...harness, child, patches,
-      setData: (next: SettingsData) => { data = next },
-      setUpdate: (next: typeof update) => { update = next },
+      ...harness, child,
       setDsh: (next: typeof dsh) => { dsh = next },
     }
   }
 
-  it('opens one child window over the main window and pushes the Host data, the shortcut status and the versions', async () => {
-    const { platform, renderer, child } = await openSettings()
+  it('opens one child window over the main window and pushes the data, the shortcut status and the versions', async () => {
+    const { platform, renderer, child, root } = await openSettings()
     expect(child.calls).toContain('setBounds')
     const { x, y, width, height } = child.bounds
     expect(x >= WORK_AREA.x && y >= WORK_AREA.y).toBe(true)
     expect(x + width <= WORK_AREA.x + WORK_AREA.width && y + height <= WORK_AREA.y + WORK_AREA.height).toBe(true)
     expect(lastSnapshot(child)).toMatchObject({
-      data: SETTINGS_DATA,
+      data: settingsData(root),
       error: null,
       electronVersion: '44.10.2',
+      autostart: { supported: true, enabled: false },
       section: { seq: 0, section: 'shortcuts' },
       shortcut: { accelerator: 'Control+P', registered: true },
       config: { resolvedLocale: 'en' },
     })
     expect(child.calls).toContain('title PromptX Settings')
     const state = settingsInvoke(platform, IPC_CHANNELS.settingsGetState)
-    await expect(state).resolves.toMatchObject({ ok: true, value: { data: SETTINGS_DATA } })
+    await expect(state).resolves.toMatchObject({ ok: true, value: { data: settingsData(root) } })
     // 再打开不新建窗口，按入口切分区。
     await renderer.invoke(IPC_CHANNELS.windowOpenSettings, 'library')
     expect(platform.windows.filter(window => window.options.page === 'settings')).toHaveLength(1)
@@ -721,38 +978,33 @@ describe('settings window (V0.1.6)', () => {
     expect(child.destroyed).toBe(true)
   })
 
-  it('forwards valid patches to the Host, refreshes on config pushes, and refuses other senders and bad patches', async () => {
-    const { platform, host, renderer, child, patches, setData, setUpdate } = await openSettings()
+  it('applies valid patches, refreshes on changes from dsh, and refuses other senders and bad patches', async () => {
+    const { platform, host, renderer, child, root } = await openSettings()
     const accepted = settingsInvoke(platform, IPC_CHANNELS.settingsUpdate, { convertYen: false })
     await expect(accepted).resolves.toEqual({ ok: true, value: { ok: true } })
-    expect(patches).toEqual([{ convertYen: false }])
-    for (const bad of [null, [], {}, { convertYen: 'no' }, { unknownField: true }, { libraryDir: 42 }]) {
+    const stored = readFileSync(settingsPath(root), 'utf8')
+    expect((JSON.parse(stored) as { config: AppConfig }).config.convertYen).toBe(false)
+    for (const bad of [null, [], {}, { convertYen: 'no' }, { unknownField: true }, { libraryDir: 42 }, { runtimeSource: 'mirror' }]) {
       await expect(settingsInvoke(platform, IPC_CHANNELS.settingsUpdate, bad)).resolves.toEqual({
         ok: false, error: { code: 'promptx/internal', detail: 'invalid arguments' },
       })
     }
-    expect(patches).toHaveLength(1)
+    expect(readFileSync(settingsPath(root), 'utf8')).toBe(stored)
     // 主窗口的 webContents 不能用设置窗口的通道。
     await expect(renderer.invoke(IPC_CHANNELS.settingsUpdate, { convertYen: true })).rejects.toThrow('untrusted sender')
     await expect(renderer.invoke(IPC_CHANNELS.settingsChooseLibraryDir)).rejects.toThrow('untrusted sender')
-    // Host 推来新配置（dsh 页面改的、或者刚写入的）：设置窗口重新取一次。
-    setData({ ...SETTINGS_DATA, config: { ...SETTINGS_DATA.config, convertYen: false } })
-    host.peer.notify('config', { ...BASE_CONFIG, convertYen: false })
-    await until(() => lastSnapshot(child).data?.config.convertYen === false, 2000, 'refresh after config')
-    // Host 拒绝时字段错误原样交给页面。
-    setUpdate(() => ({ ok: false, errors: { libraryDir: 'library-dir-reserved' } }))
-    await expect(settingsInvoke(platform, IPC_CHANNELS.settingsUpdate, { libraryDir: '/Users/me/.dsh/sessions' })).resolves.toEqual({
+    await expect(renderer.invoke(IPC_CHANNELS.settingsSetAutostart, true)).rejects.toThrow('untrusted sender')
+    // dsh 页面改的：设置窗口重新取一次。
+    await host.peer.request('settings.update', { patch: { confirmDelete: false } })
+    await until(() => lastSnapshot(child).data?.config.confirmDelete === false, 2000, 'refresh after a change from dsh')
+    // 不合法的值：字段错误原样交给页面。
+    await expect(settingsInvoke(platform, IPC_CHANNELS.settingsUpdate, { libraryDir: join(tempDir(), 'dsh', 'sessions') })).resolves.toEqual({
       ok: true, value: { ok: false, errors: { libraryDir: 'library-dir-reserved' } },
     })
   })
 
   it('answers an update only after pushing a snapshot read after the write (V0.1.6 追加 2)', async () => {
-    const { platform, child, setData, setUpdate } = await openSettings()
-    // 扮演 dsh：settings.update 返回时新值已经应用到插件（dsh-config-editor 的 edit）。
-    setUpdate((patch) => {
-      setData({ ...SETTINGS_DATA, config: { ...SETTINGS_DATA.config, ...(patch as object) } })
-      return { ok: true }
-    })
+    const { platform, child } = await openSettings()
     const sentBefore = child.sent.length
     const answered = settingsInvoke(platform, IPC_CHANNELS.settingsUpdate, { convertMiddleDot: false })
     await expect(answered).resolves.toEqual({ ok: true, value: { ok: true } })
@@ -763,16 +1015,45 @@ describe('settings window (V0.1.6)', () => {
   })
 
   it('reports a fetch failure in the snapshot and keeps the window', async () => {
-    const harness = await boot()
-    harness.host.peer.handle('settings.get', () => {
-      throw new PromptxError('promptx/settings/unavailable')
+    const platform = new FakePlatform()
+    const manager = new SettingsWindowManager({
+      platform,
+      parent: new FakeWindow({ width: 980, height: 600, backgroundColor: '#ffffff' }),
+      config: () => null,
+      shortcut: () => null,
+      request: () => Promise.reject(new PromptxError('promptx/settings/unavailable')),
+      openInDsh: () => Promise.resolve({ ok: true, value: { navigated: false } }),
+      autostart: { state: () => ({ supported: false, enabled: false }), set: () => {} },
+      logger: new MemoryLogger(),
     })
-    harness.platform.shortcuts.press('Control+P')
-    await harness.renderer.invoke(IPC_CHANNELS.windowOpenSettings)
-    const child = settingsWindow(harness.platform)
+    manager.open()
+    const child = settingsWindow(platform)
     await until(() => child.sent.some(item => item.event === 'settings.state' && (item.payload as SettingsSnapshot).error !== null), 2000, 'error')
     expect(lastSnapshot(child)).toMatchObject({ data: null, error: { code: 'promptx/settings/unavailable' } })
     expect(child.visible).toBe(true)
+    manager.dispose()
+  })
+
+  it('switches the login item on and off through the LaunchAgent file (V0.1.10 design-spec 7)', async () => {
+    const { platform, child, root } = await openSettings()
+    // 启动入口还没有写过：登录时没有东西可以运行，打不开。
+    await expect(settingsInvoke(platform, IPC_CHANNELS.settingsSetAutostart, true)).resolves.toEqual({ ok: false, error: { code: 'promptx/settings/unavailable' } })
+    mkdirSync(join(root, 'PromptX for dsh.app', 'Contents', 'MacOS'), { recursive: true })
+    writeFileSync(join(root, 'PromptX for dsh.app', 'Contents', 'MacOS', 'promptx'), '#!/bin/sh\n')
+    await expect(settingsInvoke(platform, IPC_CHANNELS.settingsSetAutostart, true)).resolves.toEqual({ ok: true, value: null })
+    expect(lastSnapshot(child).autostart).toEqual({ supported: true, enabled: true })
+    const agents = join(tempDir(), 'Library', 'LaunchAgents')
+    expect(readdirSync(agents)).toHaveLength(1)
+    await expect(settingsInvoke(platform, IPC_CHANNELS.settingsSetAutostart, 'yes')).resolves.toMatchObject({ ok: false, error: { detail: 'invalid arguments' } })
+    await expect(settingsInvoke(platform, IPC_CHANNELS.settingsSetAutostart, false)).resolves.toEqual({ ok: true, value: null })
+    expect(lastSnapshot(child).autostart).toEqual({ supported: true, enabled: false })
+    expect(readdirSync(agents)).toEqual([])
+  })
+
+  it('does not offer the login item outside macOS', async () => {
+    const { platform, child } = await openSettings({ platform: { platform: 'linux' } })
+    expect(lastSnapshot(child).autostart).toEqual({ supported: false, enabled: false })
+    await expect(settingsInvoke(platform, IPC_CHANNELS.settingsSetAutostart, true)).resolves.toMatchObject({ ok: false })
   })
 
   it('records the global shortcut instead of toggling while the settings window records one', async () => {
@@ -790,23 +1071,23 @@ describe('settings window (V0.1.6)', () => {
     expect(platform.window.visible).toBe(false)
   })
 
-  it('chooses and opens the library folder through the platform, using the Host path only', async () => {
-    const { platform, child, logger } = await openSettings()
+  it('chooses and opens the library folder through the platform, never using a path from the page', async () => {
+    const { platform, child, logger, root } = await openSettings()
     platform.chooseDirectoryAnswer = '/Users/me/Prompts'
     await expect(settingsInvoke(platform, IPC_CHANNELS.settingsChooseLibraryDir)).resolves.toEqual({ ok: true, value: '/Users/me/Prompts' })
-    expect(platform.chosen.at(-1)).toMatchObject({ window: child, options: { title: 'Choose the prompt library folder', defaultPath: SETTINGS_DATA.effectiveLibraryDir } })
+    expect(platform.chosen.at(-1)).toMatchObject({ window: child, options: { title: 'Choose the prompt library folder', defaultPath: join(root, 'library') } })
     platform.chooseDirectoryAnswer = null
     await expect(settingsInvoke(platform, IPC_CHANNELS.settingsChooseLibraryDir)).resolves.toEqual({ ok: true, value: null })
-    // 打开的目录取自 Host 的生效库目录，页面传来的参数一律不用。
+    // 打开的目录是主进程算出的生效库目录，页面传来的参数一律不用。
     await expect(settingsInvoke(platform, IPC_CHANNELS.settingsOpenLibraryDir, '/etc')).resolves.toEqual({ ok: true, value: null })
-    expect(platform.openedPaths).toEqual([SETTINGS_DATA.effectiveLibraryDir])
+    expect(platform.openedPaths).toEqual([join(root, 'library')])
     platform.openPathFails = true
     await expect(settingsInvoke(platform, IPC_CHANNELS.settingsOpenLibraryDir)).resolves.toEqual({ ok: false, error: { code: 'promptx/library/unavailable' } })
-    expect(JSON.stringify(logger.entries).includes('/Users/me/.dsh')).toBe(false)
+    expect(JSON.stringify(logger.entries).includes(root)).toBe(false)
   })
 
   it('opens dsh from the About section: dsh://open hides at once; a page that navigated hides after a moment; failures keep the window', async () => {
-    const { platform, renderer, child, setDsh } = await openSettings()
+    const { platform, renderer, child, setDsh, host, app } = await openSettings()
     const replies = [{ open: 'dsh://open', navigated: true }, { open: null, navigated: true }]
     setDsh(() => replies.shift() ?? { open: null, navigated: false })
     await expect(settingsInvoke(platform, IPC_CHANNELS.settingsOpenInDsh)).resolves.toEqual({ ok: true, value: { navigated: true } })
@@ -830,21 +1111,14 @@ describe('settings window (V0.1.6)', () => {
     await renderer.invoke(IPC_CHANNELS.windowOpenSettings)
     await expect(settingsInvoke(platform, IPC_CHANNELS.settingsOpenInDsh)).resolves.toEqual({ ok: false, error: { code: 'promptx/settings/unavailable' } })
     expect(platform.window.visible).toBe(true)
+    host.close()
+    await until(() => app.config?.dsh === null, 2000, 'offline')
+    await expect(settingsInvoke(platform, IPC_CHANNELS.settingsOpenInDsh)).resolves.toEqual({ ok: false, error: { code: 'promptx/dsh/offline' } })
+    expect(platform.window.visible).toBe(true)
   })
 
-  it('runs the e2e settings round trip: open, read, toggle the yen conversion through the Host and put it back', async () => {
-    const harness = await boot({ hello: { mode: 'e2e' } })
-    const { platform, host } = harness
-    let data: SettingsData = structuredClone(SETTINGS_DATA)
-    const patches: unknown[] = []
-    host.peer.handle('settings.get', () => data)
-    host.peer.handle('settings.update', ({ patch }) => {
-      patches.push(patch)
-      const convertYen = (patch as { convertYen: boolean }).convertYen
-      data = { ...data, config: { ...data.config, convertYen } }
-      setTimeout(() => { host.peer.notify('config', { ...BASE_CONFIG, convertYen }) }, 5)
-      return { ok: true }
-    })
+  it('runs the e2e settings round trip: open, read, toggle the yen conversion and put it back', async () => {
+    const { platform, host } = await boot({ mode: 'e2e' })
     // 扮演设置页：窗口建好后来取一次快照。
     const create = platform.createWindow.bind(platform)
     platform.createWindow = (options) => {
@@ -858,15 +1132,15 @@ describe('settings window (V0.1.6)', () => {
     }
     const result: E2eResult = await host.peer.request('e2e.run', { action: 'settings' })
     expect(result).toMatchObject({ ok: true, data: { windowCreated: true, stateRequested: true, toggled: true, reverted: true } })
-    expect(patches).toEqual([{ convertYen: false }, { convertYen: true }])
+    expect(host.of('settings').map(settings => (settings as CompanionSettings).config.convertYen)).toEqual([false, true])
     expect(settingsWindow(platform).visible).toBe(false)
   })
 })
 
-describe('writing the draft back before exit (S07, design-spec 5.2)', () => {
+describe('writing the draft before exit (S07, V0.1.10 design-spec 4.7)', () => {
   it('条目恢复写入失败时，仍等待主草稿flush完成后才退出', async () => {
-    const { platform, host, renderer } = await boot()
-    host.peer.handle('library.read', entryForEditing)
+    const { platform, host, renderer, root } = await boot()
+    writeEntry(root)
     await renderer.invoke(IPC_CHANNELS.entryEditorOpen, 'a.md')
     const child = platform.windows[1]
     if (child === undefined) throw new Error('missing child')
@@ -883,51 +1157,99 @@ describe('writing the draft back before exit (S07, design-spec 5.2)', () => {
       }
     }
     platform.ipc.send(child.sender, IPC_CHANNELS.entryEditorUpdate, '未保存条目', { anchor: 0, head: 0 }, state.value.generation)
-    let entryFailed = false
-    host.entryDraftSave = () => {
-      entryFailed = true
-      throw new PromptxError('promptx/draft/write-failed')
-    }
-    let finish!: (value: { updatedAt: string }) => void
-    let mainStarted = false
-    host.peer.handle('draft.save', () => {
-      mainStarted = true
-      return new Promise<{ updatedAt: string }>((resolve) => { finish = resolve })
-    })
+    // 条目草稿的位置被一个目录占着：写不进去。
+    await until(() => storedDraft(root, 'entry') !== null, 2000, 'entry draft')
+    rmSync(join(root, 'drafts', 'entry.json'))
+    mkdirSync(join(root, 'drafts', 'entry.json'))
     renderer.text = '必须保留的主草稿'
     renderer.ready()
-    const reply = host.peer.request('shutdown', { reason: 'dispose' })
-    await until(() => entryFailed && mainStarted, 2000, 'both flushes started')
-    await sleep(20)
-    expect(platform.exitCode).toBeNull()
-    finish({ updatedAt: 'now' })
-    await expect(reply).resolves.toEqual({})
+    await expect(host.peer.request('shutdown', { reason: 'update' })).resolves.toEqual({})
     await expect(platform.exited).resolves.toBe(0)
     expect(renderer.saves).toContain('必须保留的主草稿')
+    expect(storedDraft(root)?.text).toBe('必须保留的主草稿')
+    expect(readdirSync(join(root, 'drafts')).sort()).toEqual(['entry.json', 'main.json'])
   })
 
-  it('on shutdown asks the renderer to flush, waits for the save, replies and exits 0', async () => {
-    const { platform, host, renderer } = await boot()
-    const order: string[] = []
-    host.peer.handle('draft.save', (params) => {
-      order.push(`save:${params.text}`)
-      return { updatedAt: '2026-11-08T00:00:00Z' }
-    })
+  it('writes the unsaved entry of the entry editor before exit', async () => {
+    const { platform, host, renderer, root } = await boot()
+    writeEntry(root)
+    await renderer.invoke(IPC_CHANNELS.entryEditorOpen, 'a.md')
+    const child = platform.windows[1]
+    if (child === undefined) throw new Error('missing child')
+    const opened = await platform.ipc.invoke(child.sender, IPC_CHANNELS.entryEditorGetState) as { ok: true; value: { generation: number } }
+    child.onSend = (event, payload) => {
+      const snapshot = payload as EntryEditorSnapshot
+      if (event !== 'entryEditor.state' || snapshot.freezeId === null) return
+      platform.ipc.send(child.sender, IPC_CHANNELS.entryEditorPrepared, snapshot.freezeId, snapshot.generation, '最后一刻的条目', { anchor: 0, head: 0 })
+    }
+    platform.ipc.send(child.sender, IPC_CHANNELS.entryEditorUpdate, '未保存条目', { anchor: 0, head: 0 }, opened.value.generation)
+    await host.peer.request('shutdown', { reason: 'update' })
+    await platform.exited
+    expect(storedDraft(root, 'entry')?.text).toBe('最后一刻的条目')
+    expect(readFileSync(join(root, 'library', 'a.md'), 'utf8')).toBe(ENTRY)
+  })
+
+  it.each(['update', 'restart', 'runtime-delete'] as const)('on a %s shutdown the draft is on disk before the reply, then it says bye and exits 0', async (reason) => {
+    const { platform, host, renderer, root, locks } = await boot()
     renderer.text = 'latest draft'
     renderer.ready()
-    const reply = host.peer.request('shutdown', { reason: 'dispose' }).then((result) => {
-      order.push('reply')
-      return result
-    })
-    await expect(reply).resolves.toEqual({})
+    const atReply = await host.peer.request('shutdown', { reason }).then(() => storedDraft(root)?.text)
+    expect(atReply).toBe('latest draft')
     await expect(platform.exited).resolves.toBe(0)
-    expect(order).toEqual(['save:latest draft', 'reply'])
     expect(renderer.events('flush')).toEqual([{ id: 1 }])
+    await until(() => host.bye !== undefined, 2000, 'bye')
+    expect(host.bye).toBe(reason)
+    expect(readDiscovery(root)).toBeNull()
+    expect(locks.released).toBe(1)
+    // 重新启动由请它退出的 dsh 负责。
+    expect(platform.relaunched).toBeNull()
+  })
+
+  it('has a save that was still being written on disk when the process exits, even if the flush timed out', async () => {
+    const { platform, renderer, root, app } = await boot()
+    renderer.answerFlush = false
+    renderer.ready()
+    await renderer.call('draft.load', {})
+    // 一批排着队的写入，退出时肯定还没写完。
+    const saves = Array.from({ length: 30 }, (_, index) => renderer.call('draft.save', { text: `${index} ${'x'.repeat(100_000)}`, selection: null, binding: null }))
+    await sleep(1)
+    let atExit = ''
+    const exit = platform.exit.bind(platform)
+    platform.exit = (code) => {
+      atExit = storedDraft(root)?.text ?? ''
+      exit(code)
+    }
+    await app.shutdown('test', 0, 1)
+    expect(atExit.startsWith('29 ')).toBe(true)
+    await Promise.all(saves)
+  })
+
+  it('writes pending saves synchronously when the main process crashes, and says no reason to dsh', async () => {
+    const { platform, renderer, root, app, host } = await boot()
+    await renderer.call('draft.load', {})
+    const saves = [1, 2, 3].map(index => renderer.call('draft.save', { text: `draft ${index}`, selection: null, binding: null }))
+    await sleep(0)
+    app.crash(1)
+    expect(platform.exitCode).toBe(1)
+    expect(storedDraft(root)?.text).toBe('draft 3')
+    expect(readDiscovery(root)).toBeNull()
+    await until(() => host.bye !== undefined, 2000, 'disconnect')
+    expect(host.bye).toBeNull()
+    await Promise.all(saves)
+  })
+
+  it('finishes a library save that is under way before exiting', async () => {
+    const { platform, renderer, root } = await boot()
+    const saving = renderer.call('library.save', { text: '# 刚点了保存\n', binding: null, folder: null, mode: 'normal', requestId: 'r1' })
+    platform.clickTray('quit')
+    await platform.exited
+    expect(readdirSync(join(root, 'library')).filter(name => name.endsWith('.md'))).toHaveLength(1)
+    await expect(saving).resolves.toMatchObject({ ok: true })
   })
 
   it('replies at once when the renderer has no draft loaded yet', async () => {
     const { platform, host, renderer } = await boot()
-    await expect(host.peer.request('shutdown', { reason: 'dispose' })).resolves.toEqual({})
+    await expect(host.peer.request('shutdown', { reason: 'update' })).resolves.toEqual({})
     await expect(platform.exited).resolves.toBe(0)
     expect(renderer.events('flush')).toEqual([])
   })
@@ -937,45 +1259,44 @@ describe('writing the draft back before exit (S07, design-spec 5.2)', () => {
     renderer.answerFlush = false
     renderer.ready()
     const started = Date.now()
-    await expect(host.peer.request('shutdown', { reason: 'dispose' })).resolves.toEqual({})
+    await expect(host.peer.request('shutdown', { reason: 'update' })).resolves.toEqual({})
     expect(Date.now() - started).toBeGreaterThanOrEqual(250)
     await expect(platform.exited).resolves.toBe(0)
   })
 
-  it('exits when stdin ends (Host gone), after trying to write the draft back', async () => {
-    const { platform, host, renderer } = await boot()
+  it('keeps running when dsh disconnects', async () => {
+    const { platform, host, renderer, app } = await boot()
     renderer.ready()
-    host.toCompanion.end()
-    await expect(platform.exited).resolves.toBe(0)
-    await until(() => renderer.events('flush').length === 1, 2000, 'flush')
-  })
-
-  it('exits when the parent process is gone (orphan prevention)', async () => {
-    const harness = start({ parentPid: 999 })
-    await expect(harness.platform.exited).resolves.toBe(0)
-    expect(harness.logger.events('warn')).toContain('host.parent-gone')
-  })
-
-  it('keeps running while the parent is alive', async () => {
-    const harness = start({ parentPid: 999 })
-    harness.platform.alive.add(999)
+    host.close()
+    await until(() => app.config?.dsh === null, 2000, 'offline')
     await sleep(100)
-    expect(harness.platform.exitCode).toBeNull()
+    expect(platform.exitCode).toBeNull()
+    expect(renderer.events('flush')).toEqual([])
   })
 
   it('intercepts before-quit, writes the draft back, then exits', async () => {
-    const { platform, renderer } = await boot()
+    const { platform, renderer, root, host } = await boot()
+    renderer.text = '注销前'
     renderer.ready()
     expect(platform.beforeQuit()).toBe(true)
+    // 收尾期间再来一次也要拦：放行的话 Electron 会直接关窗退出，后面的步骤都不执行。
+    expect(platform.beforeQuit()).toBe(true)
     await expect(platform.exited).resolves.toBe(0)
-    await until(() => renderer.events('flush').length === 1, 2000, 'flush')
-    expect(platform.beforeQuit()).toBe(false)
+    expect(renderer.events('flush')).toHaveLength(1)
+    expect(storedDraft(root)?.text).toBe('注销前')
+    await until(() => host.bye !== undefined, 2000, 'bye')
+    expect(host.bye).toBe('shutdown')
   })
 
-  it('exits on SIGTERM', async () => {
-    const { platform } = await boot()
+  it('writes the draft and exits on SIGTERM', async () => {
+    const { platform, renderer, root, host } = await boot()
+    renderer.text = 'SIGTERM 之前'
+    renderer.ready()
     platform.signal('SIGTERM')
     await expect(platform.exited).resolves.toBe(0)
+    expect(storedDraft(root)?.text).toBe('SIGTERM 之前')
+    await until(() => host.bye !== undefined, 2000, 'bye')
+    expect(host.bye).toBe('shutdown')
   })
 
   it('releases the shortcut and its lock, removes the tray and stops every timer on exit', async () => {
@@ -994,7 +1315,7 @@ describe('writing the draft back before exit (S07, design-spec 5.2)', () => {
   it('runs the exit steps once even when several exit paths arrive together', async () => {
     const { app, platform, host } = await boot()
     platform.signal('SIGTERM')
-    host.toCompanion.end()
+    host.close()
     await app.shutdown('again', 5, null)
     await sleep(20)
     expect(platform.calls.filter(call => call.startsWith('exit'))).toEqual(['exit 0'])
@@ -1003,7 +1324,7 @@ describe('writing the draft back before exit (S07, design-spec 5.2)', () => {
 
 describe('renderer crashes (S14, design-spec 5.4)', () => {
   it('reloads after a crash, shows the error icon until ready, and exits 3 on a second crash within 30 s', async () => {
-    const { platform, renderer } = await boot()
+    const { platform, renderer, host } = await boot()
     renderer.ready()
     platform.window.rendererGone('crashed')
     expect(platform.window.calls).toContain('reload')
@@ -1013,6 +1334,9 @@ describe('renderer crashes (S14, design-spec 5.4)', () => {
     expect(platform.exitCode).toBeNull()
     platform.window.rendererGone('oom')
     await expect(platform.exited).resolves.toBe(3)
+    // 不说原因：dsh 按重启策略再启动一个。
+    await until(() => host.bye !== undefined, 2000, 'disconnect')
+    expect(host.bye).toBeNull()
   })
 
   it('ignores a clean exit of the renderer', async () => {
@@ -1053,7 +1377,8 @@ describe('renderer crashes (S14, design-spec 5.4)', () => {
 
 describe('global shortcut coordination (TC-02, D22)', () => {
   it('does not register a combination another live PromptX holds, and takes it over once that one is gone', async () => {
-    const harness = start()
+    const started = start()
+    const harness = { ...started, host: await connect(started) }
     const lock = shortcutLockPath(harness.paths.locksDir, 'Control+P')
     mkdirSync(harness.paths.locksDir, { recursive: true })
     writeFileSync(lock, JSON.stringify({ pid: 777, profile: 'work' }))
@@ -1069,7 +1394,7 @@ describe('global shortcut coordination (TC-02, D22)', () => {
 
     harness.platform.alive.delete(777)
     await until(() => (harness.host.lastStatus() as CompanionStatus).shortcut?.registered === true, 2000, 'takeover')
-    expect(JSON.parse(readFileSync(lock, 'utf8'))).toMatchObject({ pid: 4242, profile: 'promptx-dev' })
+    expect(JSON.parse(readFileSync(lock, 'utf8'))).toMatchObject({ pid: 4242 })
   })
 
   it('keeps refreshing the mtime of the lock it holds (heartbeat, F2)', async () => {
@@ -1097,14 +1422,14 @@ describe('global shortcut coordination (TC-02, D22)', () => {
     platform.alive.delete(777)
     await until(() => (host.lastStatus() as CompanionStatus).shortcut?.registered === true, 2000, 'taken back')
     expect([...platform.shortcuts.registered.keys()]).toEqual(['Control+P'])
-    expect(JSON.parse(readFileSync(lock, 'utf8'))).toMatchObject({ pid: 4242, profile: 'promptx-dev' })
+    expect(JSON.parse(readFileSync(lock, 'utf8'))).toMatchObject({ pid: 4242 })
   })
 
   it('warns about a macOS system shortcut but keeps the registration', async () => {
     const empty = '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0">\n<dict/>\n</plist>\n'
     const { host, platform } = await boot({
       platform: { readSystemHotkeys: () => Promise.resolve(empty) },
-      hello: { config: { ...BASE_CONFIG, globalShortcut: 'Command+Space' } },
+      config: { globalShortcut: 'Command+Space' },
     })
     await until(() => (host.lastStatus() as CompanionStatus).shortcut?.warning !== undefined, 2000, 'warning')
     expect(host.lastStatus()).toEqual({
@@ -1124,7 +1449,7 @@ describe('global shortcut coordination (TC-02, D22)', () => {
 
 describe('smoke mode', () => {
   it('after the renderer is ready shows the window, checks that close only hides, and reports', async () => {
-    const { platform, host, renderer } = await boot({ hello: { mode: 'smoke' } })
+    const { platform, host, renderer } = await boot({ mode: 'smoke' })
     renderer.ready()
     await until(() => host.of('smoke.report').length === 1, 3000, 'smoke report')
     expect(host.of('smoke.report')[0]).toEqual({
@@ -1144,7 +1469,7 @@ describe('smoke mode', () => {
 
   it('reports --no-sandbox and a failed draft load as they are', async () => {
     const { host, renderer } = await boot({
-      hello: { mode: 'smoke' },
+      mode: 'smoke',
       platform: { argv: ['/opt/electron/electron', '/lib/app', '--promptx-companion=abc', '--no-sandbox'] },
     })
     renderer.ready(false)
@@ -1153,7 +1478,7 @@ describe('smoke mode', () => {
   })
 
   it('still reports when the renderer never becomes ready', async () => {
-    const { host } = await boot({ hello: { mode: 'smoke' } })
+    const { host } = await boot({ mode: 'smoke' })
     await until(() => host.of('smoke.report').length === 1, 3000, 'smoke report')
     expect(host.of('smoke.report')[0]).toMatchObject({
       windowCreated: true,
@@ -1175,7 +1500,7 @@ describe('smoke mode', () => {
 })
 
 describe('e2e mode (testing-plan 5, D17)', () => {
-  it('refuses e2e.run unless the Host said e2e', async () => {
+  it('refuses e2e.run unless the launch arguments said e2e', async () => {
     const { host } = await boot()
     await expect(host.peer.request('e2e.run', { action: 'state' })).rejects.toMatchObject({
       rpcCode: RPC_ERROR.business,
@@ -1184,7 +1509,7 @@ describe('e2e mode (testing-plan 5, D17)', () => {
   })
 
   it('runs the core path: show, copy and hide through the renderer, verify and restore the clipboard', async () => {
-    const { platform, host, renderer } = await boot({ hello: { mode: 'e2e' } })
+    const { platform, host, renderer } = await boot({ mode: 'e2e' })
     renderer.ready()
     const text = '# 写作助手\n\n## 要求\n\n- 第一项\n    - 缩进的子项\n'
     const result = await host.peer.request('e2e.run', { action: 'core-path', text })
@@ -1207,7 +1532,7 @@ describe('e2e mode (testing-plan 5, D17)', () => {
   })
 
   it('reports state and save results from the renderer', async () => {
-    const { host, renderer } = await boot({ hello: { mode: 'e2e' } })
+    const { host, renderer } = await boot({ mode: 'e2e' })
     renderer.ready()
     const state: E2eResult = await host.peer.request('e2e.run', { action: 'state' })
     expect(state).toMatchObject({ ok: true, data: { mode: 'e2e', booted: true, rendererReady: true, tray: true, renderer: { textLength: 0 } } })
@@ -1217,13 +1542,26 @@ describe('e2e mode (testing-plan 5, D17)', () => {
   })
 })
 
+describe('e2e library read', () => {
+  it('times reading one entry', async () => {
+    const { host, root } = await boot({ mode: 'e2e' })
+    writeEntry(root)
+    const read: E2eResult = await host.peer.request('e2e.run', { action: 'host-read', relPath: 'a.md' })
+    expect(read).toEqual({ ok: true, data: { ms: expect.any(Number) as number } })
+  })
+})
+
 describe('logs (N-02)', () => {
   it('never contain the text that went through the companion', async () => {
-    const { platform, host, renderer, logger } = await boot({ hello: { mode: 'e2e', config: { ...BASE_CONFIG, profile: SENTINEL } } })
-    host.peer.handle('draft.save', () => {
-      throw new PromptxError('promptx/draft/write-failed', 'ENOSPC: no space left on device')
-    })
+    const { platform, host, renderer, logger, root } = await boot({ mode: 'e2e' })
+    const named = await FakeHost.connect(root, SENTINEL)
+    hosts.push(named)
     renderer.ready()
+    await renderer.call('draft.load', {})
+    await renderer.call('library.save', { text: SENTINEL, binding: null, folder: null, mode: 'normal', requestId: 'r1' })
+    await host.peer.request('settings.update', { patch: { optimizeInstruction: SENTINEL } })
+    // drafts 的位置是一个文件：写不进去。
+    writeFileSync(join(root, 'drafts'), '')
     await renderer.call('draft.save', { text: SENTINEL, selection: null, binding: null })
     await renderer.invoke(IPC_CHANNELS.windowCopyText, SENTINEL)
     await host.peer.request('e2e.run', { action: 'core-path', text: SENTINEL })

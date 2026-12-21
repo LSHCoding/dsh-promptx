@@ -1,8 +1,7 @@
-// CompanionApp 集成测试用的假对象：平台（窗口、托盘、剪贴板、快捷键、IPC、屏幕）、扮演 Host 的协议端、扮演界面的渲染进程。
+// CompanionApp 集成测试用的假对象：平台（窗口、托盘、剪贴板、快捷键、IPC、屏幕）、经真实 socket 连上来的 dsh Host、扮演界面的渲染进程。
 // 和真实 Electron 的行为对齐的几处：show() 在窗口原本隐藏时同步发 show 事件；close() 先发可阻止的 close 事件；
 // 主进程发给渲染进程的消息异步送达、按发送顺序处理。
 
-import { PassThrough } from 'node:stream'
 import { IPC_CHANNELS } from '../../../src/app/main/channels.ts'
 import type { ClipboardLike } from '../../../src/app/main/clipboard.ts'
 import type { IpcEventLike, IpcMainLike } from '../../../src/app/main/ipc.ts'
@@ -19,20 +18,11 @@ import type { TrayAction, TrayModel } from '../../../src/app/main/tray-model.ts'
 import type { WorkspaceOptions } from '../../../src/app/main/window-controller.ts'
 import type { BridgeEventName, BridgeResult } from '../../../src/shared/bridge.ts'
 import type { Rect } from '../../../src/shared/layout.ts'
-import { encodeFrame, FrameDecoder } from '../../../src/shared/ndjson.ts'
-import {
-  COMPANION_NOTIFICATION_METHODS,
-  MAX_FRAME_BYTES,
-  PROTOCOL_VERSION,
-  type CompanionNotifications,
-  type CompanionRequests,
-  type HelloParams,
-  type HelloResult,
-  type HostNotifications,
-  type HostRequests,
-} from '../../../src/shared/protocol.ts'
-import { RpcPeer } from '../../../src/shared/rpc.ts'
-import type { CompanionConfig } from '../../../src/shared/types.ts'
+import { connectCompanion, type CompanionConnection } from '../../../src/companion/client.ts'
+import { readDiscovery, readToken } from '../../../src/local/discovery.ts'
+import type { HostPeer } from '../../../src/services.ts'
+import { COMPANION_NOTIFICATION_METHODS, type ByeReason } from '../../../src/shared/protocol.ts'
+import type { CompanionConfig, HostState } from '../../../src/shared/types.ts'
 import { DEFAULT_TOOLBAR_SHORTCUTS } from '../../../src/shared/window-shortcuts.ts'
 
 export const WORK_AREA: Rect = { x: 0, y: 25, width: 1440, height: 875 }
@@ -346,6 +336,10 @@ export class FakePlatform implements CompanionPlatform {
   #themeListeners: (() => void)[] = []
   #beforeQuit: ((prevent: () => void) => void)[] = []
   #signals: ((signal: string) => void)[] = []
+  #activate: (() => void)[] = []
+  #secondInstance: ((argv: readonly string[]) => void)[] = []
+  /** relaunch 收到的参数。 */
+  relaunched: string[] | null = null
   #trayAction: ((action: TrayAction) => void) | null = null
 
   constructor(options: FakePlatformOptions = {}) {
@@ -386,6 +380,11 @@ export class FakePlatform implements CompanionPlatform {
     this.calls.push(`exit ${code}`)
     if (this.exitCode === null) this.exitCode = code
     this.#resolveExit(code)
+  }
+
+  relaunch(args: string[]): void {
+    this.calls.push('relaunch')
+    this.relaunched = args
   }
 
   becomeAccessory(): void {
@@ -510,6 +509,23 @@ export class FakePlatform implements CompanionPlatform {
     return prevented
   }
 
+  onActivate(listener: () => void): void {
+    this.#activate.push(listener)
+  }
+
+  /** 用户又打开了启动入口，系统把它转给正在运行的这个。 */
+  activate(): void {
+    for (const listener of this.#activate) listener()
+  }
+
+  onSecondInstance(listener: (argv: readonly string[]) => void): void {
+    this.#secondInstance.push(listener)
+  }
+
+  secondInstance(argv: readonly string[]): void {
+    for (const listener of this.#secondInstance) listener(argv)
+  }
+
   onSignal(listener: (signal: string) => void): void {
     this.#signals.push(listener)
   }
@@ -527,8 +543,7 @@ export class FakePlatform implements CompanionPlatform {
   }
 }
 
-export type HostSide = RpcPeer<HostRequests, HostNotifications, CompanionRequests, CompanionNotifications>
-
+/** 默认设置、没有 dsh 时小窗的配置（库目录按用例的临时目录另填）。 */
 export const BASE_CONFIG: CompanionConfig = {
   globalShortcut: 'Control+P',
   windowShortcuts: DEFAULT_TOOLBAR_SHORTCUTS,
@@ -539,51 +554,47 @@ export const BASE_CONFIG: CompanionConfig = {
   locale: null,
   theme: 'system',
   libraryDir: '/Users/me/.dsh/promptx/library',
-  profile: 'promptx-dev',
+  dsh: null,
 }
 
-/** 扮演 Host：用真实的帧编解码和 RpcPeer，和小程序之间是两条 PassThrough 管道。 */
+/** 扮演 dsh：用 Host 的真实连接代码，经发现文件和口令连上小程序的 socket。 */
 export class FakeHost {
-  entryDraftSave: (
-    params: CompanionRequests['entryDraft.save']['params'],
-  ) => CompanionRequests['entryDraft.save']['result'] | Promise<CompanionRequests['entryDraft.save']['result']> = () => ({
-    updatedAt: new Date().toISOString(),
-  })
-  readonly toCompanion = new PassThrough()
-  readonly fromCompanion = new PassThrough()
-  readonly peer: HostSide
-  readonly notifications: { method: string; params: unknown }[] = []
-  hello: HelloParams | null = null
-  helloResult: Omit<HelloResult, 'protocol'> & { protocol?: number }
+  readonly peer: HostPeer
+  readonly connection: CompanionConnection
+  readonly notifications: { method: string; params: unknown }[]
+  /** 小程序断开前说明的原因；没说为 null，还没断开为 undefined。 */
+  bye: ByeReason | null | undefined
 
-  constructor(helloResult: Partial<Omit<HelloResult, 'protocol'>> & { protocol?: number } = {}) {
-    this.helloResult = { hostVersion: '0.1.0', config: BASE_CONFIG, mode: 'normal', ...helloResult }
-    const decoder = new FrameDecoder({
-      maxFrameBytes: MAX_FRAME_BYTES,
-      onFrame: (value) => {
-        this.peer.receive(value)
+  private constructor(connection: CompanionConnection, notifications: FakeHost['notifications']) {
+    this.connection = connection
+    this.peer = connection.peer
+    this.notifications = notifications
+    connection.closed.then(({ bye }) => { this.bye = bye }, () => {})
+  }
+
+  static async connect(root: string, profile = 'promptx-dev'): Promise<FakeHost> {
+    await until(() => readDiscovery(root) !== null, 2000, 'discovery file')
+    const notifications: FakeHost['notifications'] = []
+    const connection = await connectCompanion({
+      endpoint: readDiscovery(root)?.endpoint ?? '',
+      token: readToken(root) ?? '',
+      hostVersion: '0.1.10',
+      profile,
+      attach: (peer) => {
+        for (const method of COMPANION_NOTIFICATION_METHODS) {
+          peer.on(method, (params) => {
+            notifications.push({ method, params })
+          })
+        }
       },
+      logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
     })
-    this.fromCompanion.on('data', (chunk: Buffer) => {
-      decoder.push(chunk)
-    })
-    this.peer = new RpcPeer({
-      send: (message) => {
-        this.toCompanion.write(encodeFrame(message))
-      },
-      defaultTimeoutMs: 5000,
-    })
-    this.peer.handle('hello', (params) => {
-      this.hello = params
-      return { protocol: PROTOCOL_VERSION, ...this.helloResult }
-    })
-    this.peer.handle('entryDraft.load', () => ({ record: null }))
-    this.peer.handle('entryDraft.save', params => this.entryDraftSave(params))
-    for (const method of COMPANION_NOTIFICATION_METHODS) {
-      this.peer.on(method, (params) => {
-        this.notifications.push({ method, params })
-      })
-    }
+    return new FakeHost(connection, notifications)
+  }
+
+  /** 报告 dsh 的外观和技能目录。 */
+  state(state: Partial<HostState>): void {
+    this.peer.notify('host.state', { locale: null, theme: 'system', skillDirs: [], agentsHome: null, ...state })
   }
 
   of(method: string): unknown[] {
@@ -595,9 +606,7 @@ export class FakeHost {
   }
 
   close(): void {
-    this.peer.close()
-    this.toCompanion.end()
-    this.fromCompanion.destroy()
+    this.connection.close()
   }
 }
 
@@ -615,6 +624,7 @@ export class FakeRenderer {
   readonly #platform: FakePlatform
   readonly #window: FakeWindow
   #queue: Promise<void> = Promise.resolve()
+  #loaded: Promise<unknown> = Promise.resolve()
 
   constructor(platform: FakePlatform) {
     this.#platform = platform
@@ -626,6 +636,7 @@ export class FakeRenderer {
 
   /** 界面挂载完成、草稿读回。 */
   ready(draftLoaded = true): void {
+    if (draftLoaded) this.#loaded = this.call('draft.load', {})
     this.#platform.ipc.send(this.#window.sender, IPC_CHANNELS.ready, { editorMounted: true, draftLoaded })
   }
 
@@ -656,6 +667,7 @@ export class FakeRenderer {
     this.received.push({ event, payload })
     if (event === 'flush') {
       if (!this.answerFlush) return
+      await this.#loaded
       const { id } = payload as { id: number }
       const result = await this.call('draft.save', { text: this.text, selection: null, binding: null })
       if (result.ok) this.saves.push(this.text)

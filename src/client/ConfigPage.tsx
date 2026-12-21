@@ -66,9 +66,6 @@ export function ConfigPage({ t, store, api }: ConfigPageProps): ReactNode {
         {error === null ? t('loading') : t('loadFailed', { reason: errorText(t, error) })}
       </p>
     )
-  } else if (status.instance === 'duplicate') {
-    // 同一个 profile 已有另一个 dsh 进程在运行 PromptX：这个进程不启动小程序、不打开草稿，整页只说明原因（design-spec 4.1）。
-    body = <p className="promptx-notice" role="status">{t('duplicateInstance')}</p>
   } else {
     body = <ConfigForm t={t} status={status} api={api} connectionError={error} />
   }

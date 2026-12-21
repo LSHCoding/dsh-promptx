@@ -239,7 +239,7 @@ export class EntryEditorManager {
       }
     } catch (error) {
       const { code } = errorInfoOf(error)
-      // 超时后 Host 可能已经移动成功。下次保存先重发原请求，确认新路径和版本后再提交继续输入的内容。
+      // 超时后文件可能已经移动成功。下次保存先重发原请求，确认新路径和版本后再提交继续输入的内容。
       if (params.moveToFolder !== undefined && code === 'promptx/channel/timeout') this.pendingMove = { state, params }
       if (code === 'promptx/library/folder-not-found') {
         const folders = await this.readFolders(state.binding.libraryDir)

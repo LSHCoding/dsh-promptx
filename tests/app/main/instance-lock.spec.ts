@@ -4,9 +4,10 @@ import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from '
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { acquireInstanceLock, CONFIRM_MS, STALE_MS, type LockClock } from '../../src/companion/instance-lock.ts'
-import { pidAlive } from '../../src/companion/process-utils.ts'
-import { failOnProcessProblems } from './process-traps.ts'
+import { acquireAppLocks, acquireInstanceLock, CONFIRM_MS, HEARTBEAT_MS, STALE_MS, type LockClock } from '../../../src/app/main/instance-lock.ts'
+import { pidAlive } from '../../../src/local/process-utils.ts'
+import { failOnProcessProblems } from '../../companion/process-traps.ts'
+import { MemoryLogger } from './helpers.ts'
 
 const roots: string[] = []
 const sleepers: ChildProcess[] = []
@@ -82,7 +83,7 @@ describe('acquireInstanceLock', () => {
   })
 
   it('takes over a stale lock that carries this process\'s own pid', async () => {
-    // 上一个 dsh 进程崩溃后留下锁，这一个进程恰好拿到了同一个 pid（重启后登录项拿到相同 pid）：本进程里并没有实例持有它。
+    // 上一个小程序崩溃后留下锁，这一个进程恰好拿到了同一个 pid（重启后登录项拿到相同 pid）：本进程并没有持有它。
     const path = await lockPath()
     await mkdir(dirname(path), { recursive: true })
     await writeFile(path, `${process.pid}\n`)
@@ -90,7 +91,7 @@ describe('acquireInstanceLock', () => {
     expect(lock.acquired).toBe(true)
     expect(await readFile(path, 'utf8')).toBe(`${process.pid}\n`)
     expect(await readdir(dirname(path))).toEqual(['instance-0123456789abcdef.lock'])
-    // 接管之后本进程里的第二个实例照样被拒绝。
+    // 接管之后本进程里再取照样被拒绝。
     expect(await acquireInstanceLock(path)).toEqual({ acquired: false, holderPid: process.pid })
     if (lock.acquired) await lock.release()
   })
@@ -178,7 +179,7 @@ describe('acquireInstanceLock', () => {
   })
 })
 
-// 审查 F2：dsh 没走清理就退出后，锁文件里的 pid 可能被一个无关的活进程复用。只看 pid 会让这个 profile 一直起不来小程序。
+// 审查 F2：小程序没走清理就退出后，锁文件里的 pid 可能被一个无关的活进程复用。只看 pid 会让小程序一直起不来。
 describe('instance lock heartbeat', () => {
   /** 墙上时钟用真实时间（和文件的修改时间比较），单调时钟由测试拨动。 */
   function fakeClock(): LockClock & { advance(ms: number): void } {
@@ -272,5 +273,76 @@ describe('instance lock heartbeat', () => {
     expect(await lock.refresh()).toBe(true)
     expect((await readFile(path, 'utf8')).trim()).toBe(String(process.pid))
     await lock.release()
+  })
+})
+
+describe('acquireAppLocks', () => {
+  async function options(overrides: Partial<Parameters<typeof acquireAppLocks>[0]> = {}): Promise<Parameters<typeof acquireAppLocks>[0]> {
+    return { electronLock: () => true, path: await lockPath(), onLost: () => {}, logger: new MemoryLogger(), waitMs: 100, ...overrides }
+  }
+
+  it('does not touch the lock file without the Electron lock', async () => {
+    const o = await options({ electronLock: () => false })
+    expect(await acquireAppLocks(o)).toBeNull()
+    await expect(stat(o.path)).rejects.toThrow('ENOENT')
+  })
+
+  it('holds the file until released and gives up when another companion keeps it', async () => {
+    const o = await options()
+    const locks = await acquireAppLocks(o)
+    expect((await readFile(o.path, 'utf8')).trim()).toBe(String(process.pid))
+    expect(await acquireAppLocks(o)).toBeNull()
+    await locks!.release()
+    await expect(stat(o.path)).rejects.toThrow('ENOENT')
+  })
+
+  it('waits for a companion that is just leaving', async () => {
+    const o = await options({ waitMs: 3_000 })
+    const leaving = await acquireInstanceLock(o.path)
+    setTimeout(() => {
+      if (leaving.acquired) leaving.release().catch(() => {})
+    }, 100)
+    const locks = await acquireAppLocks(o)
+    expect(locks).not.toBeNull()
+    await locks!.release()
+  })
+
+  it('takes over a leftover lock whose pid was reused, before it gives up waiting', async () => {
+    // 拿到了 Electron 的锁，心跳又停了一分钟以上：是残留。默认的 45 秒确认比这里肯等的时间还长。
+    const o = await options({ waitMs: 5_000 })
+    await mkdir(dirname(o.path), { recursive: true })
+    await writeFile(o.path, `${liveProcess()}\n`)
+    const old = new Date(Date.now() - STALE_MS - 60_000)
+    await utimes(o.path, old, old)
+    const locks = await acquireAppLocks(o)
+    expect(locks).not.toBeNull()
+    await locks!.release()
+  })
+
+  it('reports once when the lock is taken over', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      let lost = 0
+      const o = await options({
+        onLost: () => {
+          lost += 1
+        },
+      })
+      const locks = await acquireAppLocks(o)
+      vi.advanceTimersByTime(HEARTBEAT_MS)
+      await new Promise(resolve => setTimeout(resolve, 50))
+      expect(lost).toBe(0)
+      await writeFile(o.path, '777\n')
+      vi.advanceTimersByTime(HEARTBEAT_MS)
+      await vi.waitFor(() => {
+        expect(lost).toBe(1)
+      })
+      vi.advanceTimersByTime(HEARTBEAT_MS * 2)
+      await new Promise(resolve => setTimeout(resolve, 50))
+      expect(lost).toBe(1)
+      await locks!.release()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

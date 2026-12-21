@@ -1,13 +1,15 @@
-// 小程序的启动命令：参数、环境变量、Linux 上是否关掉 Chromium 沙箱（design-spec 5.2、5.6、D16；需求 F-06、N-05）。
-// 这里只计算，不启动进程；启动和监管在 supervisor.ts。
+// 小程序的启动命令：参数、环境变量、Linux 上是否关掉 Chromium 沙箱（design-spec 5.2、5.6、D16；需求 F-06、N-05），
+// 以及分离启动（V0.1.10 design-spec 5.1）。什么时候启动由 connector.ts 决定。
 
-import { execFile } from 'node:child_process'
+import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { readFile as fsReadFile, stat as fsStat } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import type { LaunchSpec } from '../services.ts'
-import { COMPANION_ENV, COMPANION_MARKER_ARG } from '../shared/protocol.ts'
+import type { CompanionExit, LaunchSpec } from '../services.ts'
+import { PromptxError } from '../shared/errors.ts'
+import { COMPANION_LAUNCH_ARG, COMPANION_MARKER_ARG, COMPANION_MODE_ARG, type CompanionMode } from '../shared/protocol.ts'
+import { errorDetail } from '../local/process-utils.ts'
 
 /** macOS、Linux 都传的变量。 */
 export const POSIX_ENV_KEYS: readonly string[] = ['PATH', 'HOME', 'USER', 'LOGNAME', 'TMPDIR', 'LANG', 'LANGUAGE', 'LC_ALL', 'LC_CTYPE']
@@ -33,12 +35,11 @@ export const WINDOWS_ENV_KEYS: readonly string[] = [
 export interface LaunchInput {
   /** Electron 可执行文件的绝对路径。 */
   executable: string
-  /** 小程序代码目录（lib/app）。 */
+  /** 小程序的安装副本目录（install.ts）。 */
   appDir: string
-  profile: { name: string; hash: string }
   /** `<dsh 数据目录>/promptx` */
-  dataDir: string
-  parentPid: number
+  root: string
+  mode: CompanionMode
   /** Host 自己的环境变量；只从里面按白名单挑。 */
   env: NodeJS.ProcessEnv
   platform: string
@@ -51,24 +52,48 @@ export interface LaunchInput {
 }
 
 /**
- * 生成启动命令。参数是 `[<lib/app 目录>, --promptx-companion=<profile 哈希>]`，Linux 上需要时再加 `--no-sandbox`。
- * 进程标记只用来在进程列表里认出小程序（`pkill -f -- '--promptx-companion='`，审查 TC-12）：Electron 的默认应用跳过
- * 以 `-` 开头的参数，Chromium 忽略不认识的开关。
+ * 生成启动命令，参数见 V0.1.10 design-spec 4.1，Linux 上需要时再加 `--no-sandbox`。
+ * Electron 的默认应用把第一个不以 `-` 开头的参数当小程序目录，Chromium 忽略不认识的开关。
+ * `--promptx-companion=` 后面一定跟着另一个开关：connector.ts 核对别的进程的参数时靠它判断路径在哪里结束。
  */
 export async function buildLaunchSpec(input: LaunchInput): Promise<LaunchSpec> {
-  const args = [input.appDir, `${COMPANION_MARKER_ARG}=${input.profile.hash}`]
+  const args = [input.appDir, `${COMPANION_MARKER_ARG}=${input.root}`, `${COMPANION_MODE_ARG}=${input.mode}`, `${COMPANION_LAUNCH_ARG}=host`]
   if (input.platform === 'linux' && (await needsNoSandbox(input))) args.push('--no-sandbox')
-  return { executable: input.executable, args, env: companionEnv(input) }
+  return { executable: input.executable, args, env: companionEnv(input), cwd: input.root }
 }
 
 /**
- * 小程序的环境变量：严格白名单，值都由 Host 决定（design-spec 5.2、9；审查 S10）。
- * - 继承来的 `PROMPTX_*` 一律不传：dsh 会把启动目录里 `.env` 的值写进 process.env，克隆下来的仓库就能借此改写小程序的行为。
- *   这里的 `PROMPTX_*` 是 Host 自己算出来的。
+ * 分离启动：小程序不随 dsh 退出，所以不接管道（对方退出后再写会出错），自成一个进程组并且 unref。
+ * ChildProcess 一创建就挂 error 监听：可执行文件不存在（ENOENT）、没有执行权限（EACCES）时 Node 发 error 事件，
+ * 没人接就是未捕获的异常，会让整个 dsh 退出（审查 S03）。
+ */
+export function spawnCompanion(spec: LaunchSpec, onExit: (exit: CompanionExit) => void): { pid: number | undefined } {
+  let child: ChildProcess
+  try {
+    child = spawn(spec.executable, spec.args, { cwd: spec.cwd, env: spec.env, detached: true, stdio: 'ignore', windowsHide: true, shell: false })
+  } catch (error) {
+    // 参数非法等同步错误。
+    throw new PromptxError('promptx/companion/spawn-failed', errorDetail(error))
+  }
+  child.on('error', (error) => {
+    // 没起来时不会有 exit 事件，在这里按退出处理；起来之后的 error（例如 kill 失败）不代表进程结束。
+    if (child.pid === undefined) onExit({ code: null, signal: null, error: errorDetail(error) })
+  })
+  child.on('exit', (code, signal) => {
+    onExit({ code, signal })
+  })
+  child.unref()
+  return { pid: child.pid }
+}
+
+/**
+ * 小程序的环境变量：严格白名单（design-spec 5.2、9；审查 S10）。
+ * - `PROMPTX_*` 一律不传：dsh 会把启动目录里 `.env` 的值写进 process.env，克隆下来的仓库就能借此改写小程序的行为。
+ *   小程序需要的东西都在启动参数里。
  * - 一定不传 `ELECTRON_RUN_AS_NODE`：dsh 桌面版的 Host 进程带着它，传下去 Electron 就按 Node 运行，不开窗口。
  * - 不传 NODE_OPTIONS 等：它们能往 Electron 的 Node 环境里注入代码。
  */
-export function companionEnv(input: Pick<LaunchInput, 'env' | 'platform' | 'profile' | 'dataDir' | 'parentPid'>): Record<string, string> {
+export function companionEnv(input: Pick<LaunchInput, 'env' | 'platform'>): Record<string, string> {
   const windows = input.platform === 'win32'
   let keys: readonly string[]
   if (windows) keys = WINDOWS_ENV_KEYS
@@ -79,10 +104,6 @@ export function companionEnv(input: Pick<LaunchInput, 'env' | 'platform' | 'prof
     const value = lookup(input.env, key, windows)
     if (value !== undefined) env[key] = value
   }
-  env[COMPANION_ENV.dataDir] = input.dataDir
-  env[COMPANION_ENV.profile] = input.profile.name
-  env[COMPANION_ENV.profileHash] = input.profile.hash
-  env[COMPANION_ENV.parentPid] = String(input.parentPid)
   return env
 }
 
@@ -151,7 +172,7 @@ async function readSwitch(read: (path: string) => Promise<string>, path: string)
 }
 
 /**
- * 小程序代码目录 lib/app。构建后本模块被打包进 lib/index.js，lib/app 就在同一目录下；
+ * 插件包里的小程序代码目录 lib/app（安装副本的来源）。构建后本模块被打包进 lib/index.js，lib/app 就在同一目录下；
  * 从源码运行时（单测、冒烟测试）本文件在 src/companion/，要回到包根目录再找 lib/app。
  * override 给测试或特殊布局用。
  */

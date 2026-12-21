@@ -1,8 +1,9 @@
 // 日志和错误里不出现 Prompt 内容（需求 N-02，testing-plan 第 3 节 tests/host/no-content-logs.spec.ts，审查 F7）。
 // 模拟小程序用一个哨兵字符串走一遍草稿保存、库的新建、读取、收藏、改标题、过期绑定的保存、删除、回收站、
-// 不存在的和越界的路径、搜索、优化（模拟模型，第二轮失败），收起时再写回一次草稿。
-// 之后检查：Host 的全部日志（含 debug）、配置页的状态、返回给小程序的每个错误里都没有哨兵。
+// 不存在的和越界的路径、搜索、改优化指令、优化（模拟模型，第二轮失败），退出时再写回一次草稿。
+// 之后检查：Host 的全部日志（含 debug）、小程序的日志、返回给界面的每个错误里都没有哨兵。
 
+import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Context, Message } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -48,7 +49,7 @@ function serialize(value: unknown): string {
 }
 
 describe.skipIf(process.platform === 'win32')('no prompt content in logs (N-02)', () => {
-  it('keeps the sentinel out of Host logs, the config-page status and error details', async () => {
+  it('keeps the sentinel out of the Host and companion logs, the config-page status and error details', async () => {
     const logs: string[] = []
     const library = join(await tempDir('promptx-host-library-'), 'library')
     const h = await setup({ typed: null, flush: `${SECRET} flush`, sweep: SECRET }, (ctx: Context) => {
@@ -63,7 +64,9 @@ describe.skipIf(process.platform === 'win32')('no prompt content in logs (N-02)'
     })
     const fiber = h.start({ libraryDir: library })
     await waitFor(async () => (await h.events()).some(line => line.endsWith(' sweep done')), 'sweep', 30_000)
-    const status = JSON.stringify(await h.status())
+    const status = await h.status()
+    // 重启一次，走到退出前写回草稿那一步。
+    expect((await h.post('/api/dsh-promptx/companion', { action: 'restart' })).status).toBe(200)
     await fiber.dispose()
 
     const events = await h.events()
@@ -71,7 +74,7 @@ describe.skipIf(process.platform === 'win32')('no prompt content in logs (N-02)'
     // 每一步都真的走到了：该成功的成功，该失败的失败。
     for (const name of [
       'draft.save', 'library.save', 'library.read', 'favorite', 'rename', 'library.delete', 'trash.list', 'trash.read',
-      'trash.restore', 'library.list', 'library.suggestMetadata', 'optimize.start', 'optimize.followup', 'optimize.state',
+      'trash.restore', 'library.list', 'settings.update', 'library.suggestMetadata', 'optimize.start', 'optimize.followup', 'optimize.state',
     ]) {
       expect(steps.some(line => line.includes(` step ${name} ok`)), name).toBe(true)
     }
@@ -82,9 +85,13 @@ describe.skipIf(process.platform === 'win32')('no prompt content in logs (N-02)'
     expect(events.some(line => line.endsWith(' flush ok'))).toBe(true)
 
     for (const line of steps.filter(item => item.includes(' error '))) expect(line).not.toContain(SECRET)
-    expect(status).not.toContain(SECRET)
+    // 配置页要显示优化指令，它是用户自己写的配置，不算泄露；状态里的其他内容都不能有。
+    expect(JSON.stringify({ ...status, config: { ...status.config, optimizeInstruction: '' } })).not.toContain(SECRET)
     expect(logs.length).toBeGreaterThan(0)
     const leaked = logs.filter(line => line.includes(SECRET))
     expect(leaked).toEqual([])
+    const companionLog = await readFile(join(h.root, 'mock-log.txt'), 'utf8')
+    expect(companionLog).toContain('host.connected')
+    expect(companionLog).not.toContain(SECRET)
   })
 })

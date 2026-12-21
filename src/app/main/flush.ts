@@ -1,8 +1,8 @@
-// 退出前让渲染进程把草稿写回 Host（审查 S07；design-spec 5.2「停止」、5.4「before-quit」）。
+// 退出前让渲染进程把还没保存的草稿存一次（审查 S07；design-spec 5.2「停止」、5.4「before-quit」）。
 //
 // 主进程发 flush 事件（带序号），渲染进程立即发出 draft.save，写完后调用 flushed(序号)。
 // 渲染进程保存的总是当时的最新内容，所以收到序号 N 的回应时，所有不大于 N 的请求都算完成。
-// 每个请求都有上限（shutdown 时 1.5 秒，Host 最多等 2 秒回复）：渲染进程卡住、Host 已经断开时不能把退出拖住。
+// 每个请求都有上限（shutdown 时 1.5 秒，Host 最多等 3 秒回复）：渲染进程卡住时不能把退出拖住。
 
 export type FlushResult = 'flushed' | 'timeout' | 'skipped'
 

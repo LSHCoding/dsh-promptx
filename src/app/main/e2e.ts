@@ -1,4 +1,4 @@
-// 端到端测试命令（testing-plan 5，design-spec 9、D17）。只有 hello 回复的 mode 为 e2e 时，app.ts 才注册 e2e.run；
+// 端到端测试命令（testing-plan 5，design-spec 9、D17）。只有启动参数里写明 e2e 模式时才执行；
 // 环境变量打不开它（项目目录的 .env 可以设置任意 PROMPTX_* 变量）。返回的数据只有耗时、布尔值和相对路径，不带文本。
 // 字段名和 scripts/e2e-local.mjs 的判定对应：core-path 的 showMs、copyToHiddenMs、hidden、clipboardMatches，
 // save-to-library 的 ms、relPath，typing-latency 的 ms。
@@ -9,7 +9,7 @@
 // - typing-latency：主进程生成 size 字的草稿交给渲染进程，渲染进程插入一个字符、量到绘制完成（N-01）。
 //   窗口隐藏时页面不出帧，量之前先显示小窗。
 // - state：主进程和渲染进程各报一份状态。
-// - host-read 由 Host 自己处理，不会转给小程序；转来了也只报不支持。
+// - host-read、edit-entry、settings 由 app.ts 自己处理，不经过这里。
 
 import type { E2eResult } from '../../shared/protocol.ts'
 import type { ClipboardLike } from './clipboard.ts'
@@ -76,7 +76,7 @@ function readClipboard(clipboard: ClipboardLike): Promise<string | null> {
   return clipboard.readText().catch(() => null)
 }
 
-/** 协议消息在运行时没有类型保证，先核对形状。不认识的命令（包括 Host 自己处理的 host-read）返回 null。 */
+/** 协议消息在运行时没有类型保证，先核对形状。不认识的命令（包括 app.ts 自己处理的）返回 null。 */
 export function parseE2eCommand(raw: unknown): CompanionE2eCommand | null {
   if (typeof raw !== 'object' || raw === null) return null
   const { action, text, size } = raw as { action?: unknown; text?: unknown; size?: unknown }

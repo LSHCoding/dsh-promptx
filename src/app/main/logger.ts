@@ -56,7 +56,7 @@ export function errorCode(error: unknown): string {
 
 /**
  * 一行日志：时间、进程号、级别、事件名，然后是 key=value。键名不合规的字段直接丢掉。
- * 所有 profile 的小程序写同一个 companion.log，靠进程号分开各自的行。
+ * 前后几次启动写同一个 companion.log，靠进程号分开各自的行。
  */
 export function formatLogLine(time: Date, pid: number, level: 'INFO' | 'WARN' | 'ERROR', event: string, fields?: LogFields): string {
   let line = `${time.toISOString()} ${pid} ${level} ${SAFE_TOKEN.test(event) ? event : '[redacted]'}`
@@ -75,7 +75,7 @@ export interface FileLoggerOptions {
   keepFiles?: number
   now?: () => Date
   pid?: number
-  /** WARN 和 ERROR 另抄一份给它（入口传 stderr），Host 会把小程序 stderr 的前 200 行记进自己的日志。 */
+  /** WARN 和 ERROR 另抄一份给它（入口传 stderr），从终端启动时直接看得到。 */
   echo?: (line: string) => void
 }
 

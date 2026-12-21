@@ -1,35 +1,46 @@
-// 小程序主进程的组装：和 Host 的连接、窗口、全局快捷键、菜单栏图标、IPC、偏好、退出流程。
+// 小程序主进程的组装：自己的数据（backend.ts）、和 dsh 的连接（host-server.ts）、窗口、全局快捷键、菜单栏图标、IPC、偏好、退出流程。
 // 只依赖 platform.ts 的接口，Electron 的调用都在 electron-platform.ts；测试用假的平台对象驱动这里。
 //
-// 启动顺序（design-spec 5.3、5.4）：
-// 1. 立即开始读 stdin 并发 hello（在 app ready 之前、创建任何窗口之前）；
-// 2. app ready 后：macOS 设为 accessory、装「编辑」菜单、建好隐藏的窗口并加载界面（N-01：呼出时直接显示）、建菜单栏图标；
-// 3. 第一份配置（hello 的回复）到了、窗口也建好之后登记全局快捷键，结果用 status 通知 Host。
-// nativeTheme、系统语言、screen 这些接口在 app ready 之前不保证可用，所以 hello 早到时只记下配置，等 ready 后再应用。
+// 启动顺序（V0.1.10 design-spec 4.2）：
+// 1. 先取单实例锁，拿不到就退出；拿到之前不读写草稿、设置和偏好，不开端点；
+// 2. 读设置，开端点等 dsh 来连（没有 dsh 也照常往下走）；
+// 3. app ready 后：macOS 设为 accessory、装「编辑」菜单、建好隐藏的窗口并加载界面（N-01：呼出时直接显示）、建菜单栏图标；
+// 4. 登记全局快捷键，结果用 status 通知连着的 dsh。
+// nativeTheme、系统语言、screen 这些接口在 app ready 之前不保证可用，所以在那之前 dsh 报来的外观只记下，等 ready 后再应用。
 //
-// 退出（design-spec 5.2、审查 S07）：Host 的 shutdown 请求、stdin 结束、父进程消失、before-quit、信号都走同一个流程：
-// 先让渲染进程把草稿写回 Host（最多 1.5 秒），再释放快捷键和锁、写掉偏好，然后退出。
+// 退出（V0.1.10 design-spec 4.7、审查 S07）：菜单栏的退出和重启、dsh 的 shutdown 请求、before-quit、信号都走同一个流程：
+// 先让渲染进程把草稿写进文件（最多 1.5 秒），再清理、向所有 dsh 说明原因（bye）、释放锁，然后退出。
 
+import type { AppBuild } from '../../local/app-build.ts'
 import type { BridgeResult, ResolvedConfig, WindowBounds } from '../../shared/bridge.ts'
 import { PromptxError, toErrorInfo } from '../../shared/errors.ts'
 import { DEFAULT_WINDOW, type Rect } from '../../shared/layout.ts'
 import {
+  AGENT_METHODS,
+  COMPANION_LAUNCH_ARG,
   LONG_REQUEST_TIMEOUT_MS,
-  PROTOCOL_VERSION,
+  type AgentRequestMethod,
+  type ByeReason,
   type CompanionMode,
-  type HelloResult,
+  type CompanionRequestMethod,
+  type CompanionRequests,
+  type E2eCommand,
+  type E2eResult,
   type RendererForwardedMethod,
   type SmokeReport,
 } from '../../shared/protocol.ts'
 import { RpcError } from '../../shared/rpc.ts'
 import type { CompanionConfig, CompanionStatus, ErrorInfo, SettingsSection } from '../../shared/types.ts'
-import { parseCompanionConfig, resolveConfig, resolveLocale, WINDOW_BACKGROUND, type Locale } from './appearance.ts'
+import { readToolbarShortcuts } from '../../shared/window-shortcuts.ts'
+import { resolveConfig, resolveLocale, WINDOW_BACKGROUND, type Locale } from './appearance.ts'
+import type { CompanionArgs, CompanionPaths } from './args.ts'
+import { isAutostartEnabled, setAutostart } from './autostart.ts'
+import { Backend } from './backend.ts'
 import { ClipboardWriter } from './clipboard.ts'
 import { EntryEditorManager } from './entry-editor.ts'
 import { runE2eCommand, type CopyTiming, type E2eDeps, type RendererE2eRequest } from './e2e.ts'
-import type { CompanionEnv, CompanionPaths } from './env.ts'
 import { FlushCoordinator } from './flush.ts'
-import { HostLink, type CompanionPeer, type HostLinkClose, type InputStream, type OutputStream } from './host-link.ts'
+import { HostServer } from './host-server.ts'
 import { registerEntryEditorIpc, registerIpcHandlers, registerSettingsIpc, type E2eRendererResult, type ReadyInfo } from './ipc.ts'
 import { errorCode, type CompanionLogger } from './logger.ts'
 import { boundsForReset, boundsForShow, growToMinimum, minimumSize, resizeWidth, sameRect, toolbarSpan } from './placement.ts'
@@ -51,16 +62,10 @@ import { EventWaiters, ReplyWaiters } from './waiters.ts'
 import { WindowController } from './window-controller.ts'
 
 export interface CompanionTimings {
-  /** 等 hello 回复的上限；Host 自己的握手超时是 15 秒，这里放宽一点，由 Host 先判定。 */
-  helloTimeoutMs: number
-  /** 退出前等草稿写回的上限（Host 等 shutdown 回复最多 2 秒）。 */
+  /** 退出前等草稿写完的上限（Host 等 shutdown 回复最多 3 秒）。 */
   flushMs: number
-  /** 收到 SIGTERM、SIGINT 时等草稿写回的上限：Host 发 SIGTERM 后 0.5 秒就会 SIGKILL。 */
+  /** 收到 SIGTERM、SIGINT 时等草稿写完的上限：Host 发 SIGTERM 后 1 秒就会 SIGKILL。 */
   signalFlushMs: number
-  /** 回复 shutdown 后等这一帧写进管道的上限。 */
-  replyWriteMs: number
-  /** 父进程检查的间隔。 */
-  parentCheckMs: number
   /**
    * 快捷键锁的心跳间隔（审查 F2）：多久刷新一次自己持有的锁、看一次锁有没有被接管，被另一个 profile 占着时也按这个间隔
    * 看对方是否已经退出。超过 LOCK_REFRESH_MS 时按 LOCK_REFRESH_MS。
@@ -81,11 +86,8 @@ export interface CompanionTimings {
 }
 
 export const DEFAULT_TIMINGS: CompanionTimings = {
-  helloTimeoutMs: 20_000,
   flushMs: 1500,
   signalFlushMs: 400,
-  replyWriteMs: 500,
-  parentCheckMs: 2000,
   heldRetryMs: 5000,
   settingsToastMs: 2000,
   smokeWaitMs: 5000,
@@ -102,13 +104,29 @@ const LONG_METHODS: ReadonlySet<RendererForwardedMethod> = new Set([
   'trash.list', 'trash.read', 'trash.restore',
 ])
 
+const AGENT_METHOD_SET: ReadonlySet<string> = new Set(AGENT_METHODS)
+
+function isAgentMethod(method: CompanionRequestMethod): method is AgentRequestMethod {
+  return AGENT_METHOD_SET.has(method)
+}
+
+/** 重启时沿用原来的参数，但保持隐藏：用户是从菜单栏点的「重启小窗」，不是打开启动入口。 */
+export function relaunchArgs(argv: readonly string[]): string[] {
+  return [...argv.slice(1).filter(arg => !arg.startsWith(`${COMPANION_LAUNCH_ARG}=`)), `${COMPANION_LAUNCH_ARG}=host`]
+}
+
 export interface CompanionAppOptions {
   platform: CompanionPlatform
-  env: CompanionEnv
+  args: CompanionArgs
   paths: CompanionPaths
+  build: AppBuild
+  /** 正在运行的安装副本目录。 */
+  appDir: string
   logger: CompanionLogger
-  input: InputStream
-  output: OutputStream
+  /** 取单实例锁（instance-lock.ts 的 acquireAppLocks）；拿不到时为 null。onLost：锁被另一个小程序接管了。 */
+  acquireLocks: (onLost: () => void) => Promise<{ release(): Promise<void> } | null>
+  /** 用户主目录（开机自启的 plist 放在里面），测试时替换。 */
+  home?: string
   timings?: Partial<CompanionTimings>
 }
 
@@ -116,7 +134,7 @@ type WindowEvent = 'show' | 'hide' | 'focus'
 
 /**
  * 冒烟报告。closeHides 是在协议的 SmokeReport 之外多报的一项（审查 TC-11）：向窗口发 close（等同 Alt+F4），
- * 窗口应当只隐藏、不销毁，进程也不退出。Host 那边的冒烟测试没法直接让窗口关闭，只能由小程序自己做这一步。
+ * 窗口应当只隐藏、不销毁，进程也不退出。冒烟测试在进程外面，没法直接让窗口关闭，只能由小程序自己做这一步。
  */
 export type CompanionSmokeReport = SmokeReport & { closeHides: boolean }
 
@@ -125,17 +143,15 @@ function errorInfoOf(error: unknown): ErrorInfo {
   return toErrorInfo(error)
 }
 
-function parseMode(mode: unknown): CompanionMode {
-  return mode === 'smoke' || mode === 'e2e' ? mode : 'normal'
-}
-
 export class CompanionApp {
   readonly #platform: CompanionPlatform
-  readonly #env: CompanionEnv
+  readonly #args: CompanionArgs
+  readonly #acquireLocks: CompanionAppOptions['acquireLocks']
+  readonly #home: string | undefined
   readonly #logger: CompanionLogger
   readonly #timings: CompanionTimings
-  readonly #link: HostLink
-  readonly #peer: CompanionPeer
+  readonly #backend: Backend
+  readonly #server: HostServer
   readonly #prefs: PrefsStore
   readonly #shortcuts: ShortcutManager
   readonly #flush: FlushCoordinator
@@ -143,12 +159,9 @@ export class CompanionApp {
   readonly #clipboard: ClipboardWriter
   readonly #e2eReplies = new ReplyWaiters<E2eRendererResult>()
   readonly #events = new EventWaiters<WindowEvent>()
-  readonly #handshake: Promise<boolean>
-  #resolveHandshake: (ok: boolean) => void = () => {}
-  #handshakeState: 'pending' | 'done' | 'failed' = 'pending'
 
   #startedAt = 0
-  #mode: CompanionMode | null = null
+  #locks: { release(): Promise<void> } | null = null
   #config: CompanionConfig | null = null
   #resolved: ResolvedConfig | null = null
   #window: MainWindow | null = null
@@ -170,7 +183,6 @@ export class CompanionApp {
   #hideTimer: ReturnType<typeof setTimeout> | null = null
   #trayTimer: ReturnType<typeof setTimeout> | null = null
   #smokeTimer: ReturnType<typeof setTimeout> | null = null
-  #parentTimer: ReturnType<typeof setInterval> | null = null
   #heldTimer: ReturnType<typeof setInterval> | null = null
   #exitFlush: Promise<void> | null = null
   #quitting = false
@@ -178,26 +190,64 @@ export class CompanionApp {
 
   constructor(options: CompanionAppOptions) {
     this.#platform = options.platform
-    this.#env = options.env
+    this.#args = options.args
+    this.#acquireLocks = options.acquireLocks
+    this.#home = options.home
     this.#logger = options.logger
     this.#timings = { ...DEFAULT_TIMINGS, ...options.timings }
-    this.#handshake = new Promise<boolean>((resolve) => {
-      this.#resolveHandshake = resolve
-    })
-    this.#link = new HostLink({
-      input: options.input,
-      output: options.output,
+    this.#backend = new Backend({
+      root: options.args.root,
+      version: options.build.version,
+      electronVersion: options.platform.electronVersion,
+      locale: () => this.#locale(),
       logger: options.logger,
-      onClose: (why) => {
-        this.#hostGone(why)
+      onSettings: (settings, libraryChanged) => {
+        if (libraryChanged) this.#window?.send('library.changed', { libraryDir: settings.effectiveLibraryDir })
+        this.#server.broadcast('settings', settings)
+        this.#applyConfig()
       },
     })
-    this.#peer = this.#link.peer
+    this.#server = new HostServer({
+      root: options.args.root,
+      build: options.build,
+      appDir: options.appDir,
+      electron: options.platform.electronVersion,
+      logger: options.logger,
+      getSettings: () => this.#backend.settings,
+      handlers: {
+        'shutdown': async ({ reason }) => {
+          await this.#beginExit(`host-${reason}`, this.#timings.flushMs)
+          // 回复是在这个函数返回之后才写出去的：排到下一轮再退出，HostServer.stop 会等已写出的帧送完。
+          setTimeout(() => {
+            runTask(this.#logger, 'exit-after-reply', () => this.#exitNow(0, reason))
+          }, 0)
+          return {}
+        },
+        'library.hasTitle': async ({ title }) => ({ exists: await this.#backend.hasTitle(title) }),
+        'settings.update': params => this.#backend.request('settings.update', params),
+        'e2e.run': command => this.#runE2e(command),
+      },
+      onDshChange: () => {
+        this.#applyConfig()
+      },
+      onHostState: (state) => {
+        this.#backend.setDsh(state)
+        this.#applyConfig()
+      },
+      onWindowCommand: (params: unknown) => {
+        this.#windowCommand(typeof params === 'object' && params !== null ? (params as Record<string, unknown>).command : undefined)
+      },
+      onOptimizeEvent: (event) => {
+        this.#window?.send('optimize.event', event)
+      },
+      pid: options.platform.pid,
+    })
     this.#prefs = new PrefsStore({ file: options.paths.prefs, logger: options.logger, pid: options.platform.pid })
     const locks = new ShortcutLocks({
       dir: options.paths.locksDir,
       pid: options.platform.pid,
-      profile: options.env.profile,
+      // 一个数据目录只有一个小程序，锁里不用再记是哪个 profile；V0.1.9 的小程序还会读这一项来显示。
+      profile: 'shared',
       isAlive: pid => options.platform.isProcessAlive(pid),
       onProblem: (code) => {
         this.#logger.warn('shortcut.lock-problem', { code })
@@ -241,7 +291,7 @@ export class CompanionApp {
       unresponsiveLimitMs: this.#timings.rendererUnresponsiveMs,
       onFatal: (reason) => {
         this.#logger.error('renderer.fatal', { reason })
-        runTask(this.#logger, 'renderer-fatal-exit', () => this.shutdown(`renderer-${reason}`, RENDERER_FATAL_EXIT_CODE, null))
+        runTask(this.#logger, 'renderer-fatal-exit', () => this.shutdown(`renderer-${reason}`, RENDERER_FATAL_EXIT_CODE, null, null))
       },
     })
     this.#clipboard = new ClipboardWriter(options.platform.clipboard)
@@ -252,18 +302,21 @@ export class CompanionApp {
     return this.#resolved
   }
 
-  get mode(): CompanionMode | null {
-    return this.#mode
+  get mode(): CompanionMode {
+    return this.#args.mode
   }
 
   start(): void {
     this.#startedAt = this.#platform.now()
-    this.#registerHostHandlers()
-    this.#link.start()
-    runTask(this.#logger, 'hello', () => this.#hello())
-    this.#prefs.load()
-    this.#prefs.restoreWithoutSession()
-    this.#watchParent()
+    // 用户打开启动入口：窗口还没建好时先记下，建好后显示。
+    if (this.#args.launch === 'launcher') this.#windowCommand('show')
+    this.#platform.onActivate(() => {
+      this.#windowCommand('show')
+    })
+    this.#platform.onSecondInstance((argv) => {
+      // dsh 和开机自启启动的第二个实例不该让小窗弹出来。
+      if (argv.includes(`${COMPANION_LAUNCH_ARG}=launcher`)) this.#windowCommand('show')
+    })
     registerIpcHandlers(this.#platform.ipc, {
       isTrusted: sender => this.#window?.isSender(sender) ?? false,
       onRejected: (channel, why) => {
@@ -302,185 +355,181 @@ export class CompanionApp {
     registerEntryEditorIpc(this.#platform.ipc, sender => this.#window?.isSender(sender) ?? false, () => this.#entryEditor)
     registerSettingsIpc(this.#platform.ipc, () => this.#settingsWindow)
     this.#platform.onBeforeQuit((prevent) => {
-      if (this.#finalized) return
-      // 系统注销、关机时 Electron 走 before-quit：先拦下来写回草稿，再自己退出（app.exit 不再触发 before-quit）。
+      // 系统注销、关机时 Electron 走 before-quit：先拦下来写完草稿，再自己退出（app.exit 不再触发 before-quit）。
+      // 已经在退出时也要拦：放行的话 Electron 接着就关窗、退出，后面的 bye 和释放锁都不会执行。每一步都有上限，不会一直挡住注销。
       prevent()
       runTask(this.#logger, 'before-quit', () => this.shutdown('before-quit', 0, this.#timings.flushMs))
     })
-    this.#platform.onSignal((signal) => {
-      runTask(this.#logger, 'signal', () => this.shutdown(`signal-${signal}`, 0, this.#timings.signalFlushMs))
-    })
-    runTask(this.#logger, 'boot', () => this.#platform.whenReady().then(() => {
+    runTask(this.#logger, 'start', () => this.#start())
+  }
+
+  async #start(): Promise<void> {
+    try {
+      const locks = await this.#acquireLocks(() => {
+        this.#lockLost()
+      })
+      if (locks === null) {
+        // 已经有一个在运行（要显示小窗的意图由 second-instance 转给了它）。用 0 退出，Host 据此知道不是崩溃。
+        this.#finalized = true
+        this.#logger.info('start.already-running')
+        this.#platform.exit(0)
+        return
+      }
+      if (this.#exiting()) {
+        await locks.release()
+        return
+      }
+      this.#locks = locks
+      this.#backend.load()
+      this.#prefs.load()
+      this.#prefs.restoreWithoutSession()
+      this.#applyConfig()
+      // 端点开不出来时照常运行：不靠 dsh 的功能都能用。
+      runTask(this.#logger, 'host-server', this.#server.start())
+      if (this.#args.mode === 'smoke') {
+        // 界面迟迟不报告就绪时也要发出报告，冒烟测试才能看到是哪一步没做到，而不是只等到超时。
+        this.#smokeTimer = setTimeout(() => {
+          this.#smokeTimer = null
+          this.#startSmoke(null)
+        }, this.#timings.smokeReportMs)
+      }
+      await this.#platform.whenReady()
       this.#boot()
-    }))
+    } catch (error) {
+      this.#logger.error('start.failed', { error: errorCode(error) })
+      await this.shutdown('start-failed', 1, null, null)
+    }
   }
 
-  /** 退出：先写回草稿（flushMs 为 null 时不等），再清理并退出。多条退出路径同时到达时只执行一次。 */
-  shutdown(reason: string, code: number, flushMs: number | null): Promise<void> {
-    return this.#beginExit(reason, flushMs).then(() => {
-      this.#exitNow(code)
-    })
+  /**
+   * 退出：先写完草稿（flushMs 为 null 时不等界面），再清理并退出。多条退出路径同时到达时只执行一次。
+   * bye 是告诉 dsh 的原因；null 表示意外退出，由 dsh 按重启策略再启动一个。
+   */
+  async shutdown(reason: string, code: number, flushMs: number | null, bye: ByeReason | null = 'shutdown', relaunch = false): Promise<void> {
+    await this.#beginExit(reason, flushMs)
+    await this.#exitNow(code, bye, relaunch)
   }
 
-  /** 主进程出现未捕获的异常：状态已经不可信，不等写回，立即清理并退出，交给 Host 重启。 */
+  /** 主进程出现未捕获的异常：状态已经不可信，不等界面和 dsh，把已经收到的草稿写掉就退出，交给 dsh 重启（没有 dsh 时由用户再打开）。 */
   crash(code = 1): void {
     if (this.#finalized) return
+    this.#finalized = true
+    this.#quitting = true
     this.#logger.error('main.crash', { code })
-    this.#exitNow(code)
+    this.#backend.flushDraftsSync()
+    this.#cleanup()
+    // 不等它：发现文件和口令在返回之前就已经删掉。锁文件留给下一个小程序按「进程不在了」接管。
+    runTask(this.#logger, 'host-server-stop', this.#server.stop(null))
+    this.#platform.exit(code)
+  }
+
+  /** 锁被另一个小程序接管了：本进程卡住了很久。草稿和设置已经归它写，这里什么都不再写，直接退出。 */
+  #lockLost(): void {
+    if (this.#finalized) return
+    this.#finalized = true
+    this.#quitting = true
+    this.#logger.error('app-lock.lost')
+    this.#prefs.dispose()
+    this.#cleanup(false)
+    runTask(this.#logger, 'host-server-stop', this.#server.stop(null))
+    this.#platform.exit(1)
   }
 
   // ───────────────────────────── Host ─────────────────────────────
 
-  #registerHostHandlers(): void {
-    this.#peer.handle('ping', () => ({}))
-    // e2e.run 一开始就注册，但要等握手完成、且 Host 在 hello 回复里说是 e2e 模式才执行（design-spec 9）。
-    // 不能等握手之后再注册：Host 回复 hello 后立刻就算「运行中」，紧跟着发来的请求可能和 hello 的回复
-    // 在同一次读取里到达，那时握手的后续处理（一个微任务）还没执行，处理函数还不存在（本机端到端测试复现）。
-    this.#peer.handle('e2e.run', async (command) => {
-      const ok = await this.#handshake
-      if (!ok || this.#mode !== 'e2e') throw new PromptxError('promptx/internal', 'e2e disabled')
-      if (command.action === 'edit-entry') {
-        const editor = this.#entryEditor
-        if (editor === null) return { ok: false, data: { windowCreated: false } }
-        const reusingWindow = editor.windowCreated
-        this.#controller?.show('e2e-entry')
-        const opened = await editor.open(command.relPath)
-        if (!opened.ok) return { ok: false, data: {}, error: opened.error }
-        const deadline = this.#platform.now() + 3000
-        while (!reusingWindow && !editor.stateRequested && this.#platform.now() < deadline) {
-          await new Promise(resolve => setTimeout(resolve, 10))
-        }
-        const stateRequested = editor.stateRequested
-        // 首次加载由子窗请求文档。复用子窗时由主进程推送新文档，再用渲染进程回传确认。
-        await new Promise(resolve => setTimeout(resolve, 100))
-        const { metadata, folder } = command
-        editor.sendE2eText(command.text, metadata, folder)
-        const textDeadline = this.#platform.now() + 3000
-        let echoed = editor.getState()
-        const rendererMatches = () => echoed.ok && echoed.value.text === command.text
-          && (folder === undefined || echoed.value.metadata.folder === folder) && (
-          metadata === undefined || (echoed.value.metadata.title === metadata.title && echoed.value.metadata.tags === metadata.tags.join(', '))
-        )
-        while (!rendererMatches() && this.#platform.now() < textDeadline) {
-          await new Promise(resolve => setTimeout(resolve, 10))
-          echoed = editor.getState()
-        }
-        if (!rendererMatches()) return { ok: false, data: { stateRequested, rendererEchoed: false } }
-        const saved = await editor.save()
-        const snapshot = editor.getState()
-        const metadataMatches = metadata === undefined || (snapshot.ok && snapshot.value.binding.title === metadata.title &&
-          snapshot.value.metadata.savedTags.length === metadata.tags.length &&
-          metadata.tags.every((tag, index) => tag === snapshot.value.metadata.savedTags[index]))
-        const name = command.relPath.split('/').at(-1)
-        const expectedPath = folder === undefined ? command.relPath : folder === '' ? name : `${folder}/${name}`
-        const result = {
-          ok: saved.ok && (reusingWindow || stateRequested) && metadataMatches
-            && snapshot.ok && snapshot.value.binding.relPath === expectedPath,
-          data: {
-            windowCreated: editor.windowCreated, stateRequested,
-            rendererEchoed: true,
-            targetRelPath: snapshot.ok ? snapshot.value.binding.relPath : null,
-            savedBodyMatches: snapshot.ok && snapshot.value.binding.savedBody === command.text,
-            metadataMatches,
-          },
-        }
-        if (saved.ok) await editor.close()
-        return result
+  /** 端到端测试命令，只在启动参数里写明 e2e 模式时执行（design-spec 9）。 */
+  async #runE2e(command: E2eCommand): Promise<E2eResult> {
+    if (this.#args.mode !== 'e2e') throw new PromptxError('promptx/internal', 'e2e disabled')
+    if (command.action === 'host-read') {
+      const started = this.#platform.now()
+      await this.#backend.request('library.read', { relPath: command.relPath })
+      return { ok: true, data: { ms: Math.round(this.#platform.now() - started) } }
+    }
+    if (command.action === 'edit-entry') {
+      const editor = this.#entryEditor
+      if (editor === null) return { ok: false, data: { windowCreated: false } }
+      const reusingWindow = editor.windowCreated
+      this.#controller?.show('e2e-entry')
+      const opened = await editor.open(command.relPath)
+      if (!opened.ok) return { ok: false, data: {}, error: opened.error }
+      const deadline = this.#platform.now() + 3000
+      while (!reusingWindow && !editor.stateRequested && this.#platform.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 10))
       }
-      if (command.action === 'settings') return this.#e2eSettings()
-      return runE2eCommand(command, this.#e2eDeps())
-    })
-    this.#peer.handle('shutdown', async () => {
-      await this.#beginExit('host-shutdown', this.#timings.flushMs)
-      // 回复是在这个函数返回之后才写出去的：排到下一轮再退出，并等这一帧真的写进管道（macOS 上写管道是异步的）。
-      setTimeout(() => {
-        runTask(this.#logger, 'exit-after-reply', () => this.#link.whenWritten(this.#timings.replyWriteMs).then(() => {
-          this.#exitNow(0)
-        }))
-      }, 0)
-      return {}
-    })
-    this.#peer.on('config', (raw) => {
-      const config = parseCompanionConfig(raw, this.#config)
-      if (config === null) {
-        this.#logger.warn('config.invalid')
-        return
+      const stateRequested = editor.stateRequested
+      // 首次加载由子窗请求文档。复用子窗时由主进程推送新文档，再用渲染进程回传确认。
+      await new Promise(resolve => setTimeout(resolve, 100))
+      const { metadata, folder } = command
+      editor.sendE2eText(command.text, metadata, folder)
+      const textDeadline = this.#platform.now() + 3000
+      let echoed = editor.getState()
+      const rendererMatches = () => echoed.ok && echoed.value.text === command.text
+        && (folder === undefined || echoed.value.metadata.folder === folder) && (
+        metadata === undefined || (echoed.value.metadata.title === metadata.title && echoed.value.metadata.tags === metadata.tags.join(', '))
+      )
+      while (!rendererMatches() && this.#platform.now() < textDeadline) {
+        await new Promise(resolve => setTimeout(resolve, 10))
+        echoed = editor.getState()
       }
-      this.#applyConfig(config)
-    })
-    this.#peer.on('window.command', (payload: unknown) => {
-      this.#windowCommand(typeof payload === 'object' && payload !== null ? (payload as Record<string, unknown>).command : undefined)
-    })
-    this.#peer.on('optimize.event', (event) => {
-      this.#window?.send('optimize.event', event)
-    })
-    this.#peer.on('library.changed', (payload) => {
-      this.#window?.send('library.changed', payload)
-    })
+      if (!rendererMatches()) return { ok: false, data: { stateRequested, rendererEchoed: false } }
+      const saved = await editor.save()
+      const snapshot = editor.getState()
+      const metadataMatches = metadata === undefined || (snapshot.ok && snapshot.value.binding.title === metadata.title &&
+        snapshot.value.metadata.savedTags.length === metadata.tags.length &&
+        metadata.tags.every((tag, index) => tag === snapshot.value.metadata.savedTags[index]))
+      const name = command.relPath.split('/').at(-1)
+      const expectedPath = folder === undefined ? command.relPath : folder === '' ? name : `${folder}/${name}`
+      const result = {
+        ok: saved.ok && (reusingWindow || stateRequested) && metadataMatches
+          && snapshot.ok && snapshot.value.binding.relPath === expectedPath,
+        data: {
+          windowCreated: editor.windowCreated, stateRequested,
+          rendererEchoed: true,
+          targetRelPath: snapshot.ok ? snapshot.value.binding.relPath : null,
+          savedBodyMatches: snapshot.ok && snapshot.value.binding.savedBody === command.text,
+          metadataMatches,
+        },
+      }
+      if (saved.ok) await editor.close()
+      return result
+    }
+    if (command.action === 'settings') return this.#e2eSettings()
+    return runE2eCommand(command, this.#e2eDeps())
   }
 
-  async #hello(): Promise<void> {
-    const started = this.#platform.now()
-    let result: HelloResult
-    try {
-      result = await this.#peer.request('hello', {
-        protocol: PROTOCOL_VERSION,
-        appVersion: this.#platform.appVersion,
-        electron: this.#platform.electronVersion,
-        platform: this.#platform.platform,
-        arch: this.#platform.arch,
-      }, { timeoutMs: this.#timings.helloTimeoutMs })
-      if (result.protocol !== PROTOCOL_VERSION) throw new PromptxError('promptx/companion/protocol-mismatch')
-    } catch (error) {
-      this.#logger.error('hello.failed', { error: errorCode(error) })
-      this.#handshakeState = 'failed'
-      this.#resolveHandshake(false)
-      await this.shutdown('hello-failed', 1, null)
-      return
-    }
-    this.#mode = parseMode(result.mode)
-    this.#logger.info('hello.done', { ms: this.#platform.now() - started, mode: this.#mode })
-    this.#handshakeState = 'done'
-    this.#resolveHandshake(true)
-    const config = parseCompanionConfig(result.config, null)
-    if (config === null) this.#logger.warn('config.invalid')
-    else this.#applyConfig(config)
-    this.#reportStatus()
-    if (this.#mode === 'smoke') {
-      // 界面迟迟不报告就绪时也要发出报告，冒烟测试才能看到是哪一步没做到，而不是只等到超时。
-      this.#smokeTimer = setTimeout(() => {
-        this.#smokeTimer = null
-        this.#startSmoke(null)
-      }, this.#timings.smokeReportMs)
-      this.#maybeStartSmoke()
+  /** 按方法把请求交给自己的数据层，或者转给连着的 dsh（没有时以 promptx/dsh/offline 失败）。 */
+  #request<M extends CompanionRequestMethod>(
+    method: M, params: CompanionRequests[M]['params'], options: { timeoutMs?: number } = {},
+  ): Promise<CompanionRequests[M]['result']> {
+    if (isAgentMethod(method)) return this.#server.request(method, params as never, options)
+    return this.#backend.request(method, params as never, options)
+  }
+
+  #companionConfig(): CompanionConfig {
+    const { config, effectiveLibraryDir } = this.#backend.settings
+    const { locale, theme } = this.#backend.dsh
+    return {
+      globalShortcut: config.globalShortcut,
+      windowShortcuts: readToolbarShortcuts(field => config[field]),
+      hideOnBlur: config.hideOnBlur,
+      confirmDelete: config.confirmDelete,
+      convertMiddleDot: config.convertMiddleDot,
+      convertYen: config.convertYen,
+      locale,
+      theme,
+      libraryDir: effectiveLibraryDir,
+      dsh: this.#server.dsh,
     }
   }
 
-  #hostGone(why: HostLinkClose): void {
-    // stdout 断了：草稿请求发不出去，不必等写回。stdin 结束时 stdout 可能还通，尽量写回一次。
-    const flushMs = why === 'stdout-error' ? null : this.#timings.flushMs
-    runTask(this.#logger, 'host-gone', () => this.shutdown(why, 0, flushMs))
-  }
-
-  /** 防孤儿的兜底（design-spec 5.2）：stdin 结束是主要信号，这里每 2 秒确认一次父进程还在。 */
-  #watchParent(): void {
-    const pid = this.#env.parentPid
-    if (pid === null) return
-    this.#parentTimer = setInterval(() => {
-      if (this.#platform.isProcessAlive(pid)) return
-      if (this.#parentTimer !== null) clearInterval(this.#parentTimer)
-      this.#parentTimer = null
-      this.#logger.warn('host.parent-gone')
-      runTask(this.#logger, 'parent-gone', () => this.shutdown('parent-gone', 0, this.#timings.flushMs))
-    }, this.#timings.parentCheckMs)
-  }
-
-  #applyConfig(config: CompanionConfig): void {
+  /** 设置、dsh 的外观或者连着的 dsh 变了：重新算一遍小窗用的配置。 */
+  #applyConfig(): void {
+    const config = this.#companionConfig()
     this.#config = config
-    // Host 的配置有变化（任何字段，包括设置窗口刚写入的）：设置窗口重新取一次完整的配置。
+    // 任何字段有变化（包括设置窗口刚写入的）：设置窗口重新取一次完整的配置。
     if (this.#settingsWindow !== null) runTask(this.#logger, 'settings-config', this.#settingsWindow.refresh())
     // app ready 之前只记下来，#boot 里再应用。
-    if (!this.#booted) return
+    if (!this.#booted || this.#finalized) return
     this.#applyThemeSource(config.theme)
     this.#refreshAppearance()
     this.#shortcuts.apply(config.globalShortcut)
@@ -542,11 +591,11 @@ export class CompanionApp {
   }
 
   /**
-   * 状态有变化才通知 Host（快捷键、托盘、可见性、语言、界面崩溃）。握手完成之前 Host 还不认这个连接；
+   * 状态有变化才通知 dsh（快捷键、托盘、可见性、语言、界面崩溃）；之后连上的 dsh 由 HostServer 补发最近一次的。
    * app ready 之前还没有托盘和快捷键，系统语言也不保证读得到，#boot 末尾会报第一次。
    */
   #reportStatus(): void {
-    if (this.#handshakeState !== 'done' || !this.#booted || this.#finalized) return
+    if (!this.#booted || this.#finalized) return
     const status: CompanionStatus = {
       shortcut: this.#shortcuts.status(),
       tray: this.#tray !== null,
@@ -557,13 +606,16 @@ export class CompanionApp {
     const key = JSON.stringify(status)
     if (key === this.#lastStatus) return
     this.#lastStatus = key
-    this.#peer.notify('status', status)
+    this.#server.broadcast('status', status)
   }
 
   // ───────────────────────────── 窗口 ─────────────────────────────
 
   #boot(): void {
-    if (this.#finalized) return
+    if (this.#exiting()) return
+    this.#platform.onSignal((signal) => {
+      runTask(this.#logger, 'signal', () => this.shutdown(`signal-${signal}`, 0, this.#timings.signalFlushMs))
+    })
     this.#platform.onThemeUpdated(() => {
       this.#refreshAppearance()
     })
@@ -595,10 +647,7 @@ export class CompanionApp {
         platform: this.#platform,
         parent: window,
         config: () => this.#resolved,
-        request: async (method, params) => {
-          if (!(await this.#handshake)) throw new PromptxError('promptx/channel/closed')
-          return this.#peer.request(method, params)
-        },
+        request: (method, params) => this.#request(method, params),
         changed: (libraryDir) => { window.send('library.entriesChanged', { libraryDir }) },
         logger: this.#logger,
       })
@@ -608,11 +657,18 @@ export class CompanionApp {
         parent: window,
         config: () => this.#resolved,
         shortcut: () => this.#shortcuts.status(),
-        request: async (method, params) => {
-          if (!(await this.#handshake)) throw new PromptxError('promptx/channel/closed')
-          return this.#peer.request(method, params)
-        },
+        request: (method, params) => this.#request(method, params),
         openInDsh: () => this.#openInDsh(),
+        autostart: {
+          state: () => {
+            const supported = this.#platform.platform === 'darwin'
+            return { supported, enabled: supported && isAutostartEnabled(this.#autostartOptions()) }
+          },
+          set: (enabled) => {
+            if (this.#platform.platform !== 'darwin') throw new PromptxError('promptx/settings/unavailable')
+            setAutostart(enabled, this.#autostartOptions())
+          },
+        },
         logger: this.#logger,
       })
       this.#controller = new WindowController({
@@ -649,9 +705,9 @@ export class CompanionApp {
       })
       this.#wireWindow(window)
     } catch (error) {
-      // 没有窗口小程序就没有用处：退出码非零，交给 Host 的重启策略。
+      // 没有窗口小程序就没有用处：退出码非零，交给 dsh 的重启策略。
       this.#logger.error('boot.window-failed', { error: errorCode(error) })
-      runTask(this.#logger, 'boot-failed-exit', () => this.shutdown('boot-failed', 1, null))
+      runTask(this.#logger, 'boot-failed-exit', () => this.shutdown('boot-failed', 1, null, null))
       return
     }
     try {
@@ -830,10 +886,9 @@ export class CompanionApp {
 
   async #forward(method: RendererForwardedMethod, params: Record<string, unknown>): Promise<BridgeResult<unknown>> {
     const started = this.#platform.now()
-    // 握手完成前 Host 还不认这个连接：等 hello 回来再转发。
-    if (!(await this.#handshake)) return { ok: false, error: { code: 'promptx/channel/closed' } }
     try {
-      const value = await this.#request(method, params)
+      // 方法名已经核对过在白名单里；参数的具体形状由处理请求的那一端校验，这里不重复一遍协议表的类型检查。
+      const value = await this.#request(method, params as never, LONG_METHODS.has(method) ? { timeoutMs: LONG_REQUEST_TIMEOUT_MS } : {})
       const ms = this.#platform.now() - started
       if (ms >= this.#timings.slowCallMs) this.#logger.info('call.slow', { method, ms })
       return { ok: true, value }
@@ -842,12 +897,6 @@ export class CompanionApp {
       this.#logger.warn('call.failed', { method, code: info.code, ms: this.#platform.now() - started })
       return { ok: false, error: info }
     }
-  }
-
-  #request(method: RendererForwardedMethod, params: Record<string, unknown>): Promise<unknown> {
-    const options = LONG_METHODS.has(method) ? { timeoutMs: LONG_REQUEST_TIMEOUT_MS } : {}
-    // 方法名已经核对过在白名单里；参数的具体形状由 Host 校验，主进程不重复一遍协议表的类型检查。
-    return this.#peer.request(method, params as never, options)
   }
 
   /**
@@ -886,8 +935,7 @@ export class CompanionApp {
   async #openInDsh(): Promise<BridgeResult<{ navigated: boolean }>> {
     let result: { open: string | null; navigated: boolean }
     try {
-      if (!(await this.#handshake)) throw new PromptxError('promptx/channel/closed')
-      result = await this.#peer.request('host.openSettings', {})
+      result = await this.#request('host.openSettings', {})
     } catch (error) {
       const info = errorInfoOf(error)
       this.#logger.warn('settings.dsh-failed', { code: info.code })
@@ -931,9 +979,11 @@ export class CompanionApp {
         this.#openSettingsWindow()
         return
       case 'restart':
-        // Host 会走正常的停止流程（shutdown 请求里写回草稿）再启动新的小程序（F-05：草稿不丢）。
-        this.#logger.info('restart.requested')
-        this.#peer.notify('host.restartCompanion', {})
+        // 自己写完草稿再重启，不经过 dsh：dsh 可能没开（F-05：草稿不丢）。
+        runTask(this.#logger, 'tray-restart', () => this.shutdown('tray-restart', 0, this.#timings.flushMs, 'restart', true))
+        return
+      case 'quit':
+        runTask(this.#logger, 'tray-quit', () => this.shutdown('tray-quit', 0, this.#timings.flushMs, 'user-quit'))
         return
     }
   }
@@ -970,7 +1020,7 @@ export class CompanionApp {
   // ───────────────────────────── 冒烟测试与端到端测试 ─────────────────────────────
 
   #maybeStartSmoke(): void {
-    if (this.#mode !== 'smoke' || this.#readyInfo === null || !this.#booted) return
+    if (this.#args.mode !== 'smoke' || this.#readyInfo === null || !this.#booted) return
     this.#startSmoke(this.#readyInfo)
   }
 
@@ -1006,7 +1056,7 @@ export class CompanionApp {
       closeHides,
     }
     if (this.#finalized) return
-    this.#peer.notify('smoke.report', report)
+    this.#server.broadcast('smoke.report', report)
     this.#logger.info('smoke.reported', { windowShown, rendererReady: report.rendererReady, draftLoaded: report.draftLoaded, closeHides })
   }
 
@@ -1034,7 +1084,7 @@ export class CompanionApp {
       now: () => this.#platform.now(),
       copyTiming: () => ({ ...this.#copyTiming }),
       state: () => ({
-        mode: this.#mode,
+        mode: this.#args.mode,
         booted: this.#booted,
         visible: this.#window?.isVisible() ?? false,
         focused: this.#window?.isFocused() ?? false,
@@ -1049,8 +1099,8 @@ export class CompanionApp {
   }
 
   /**
-   * 端到端：打开设置窗口，等设置页来取快照，经设置窗口的更新路径切换一次「¥ 转换」并等 Host 的配置带回新值，再改回原值。
-   * 验证的是真实 dsh 里 settings.get / settings.update 和 config 推送这一圈（V0.1.6 design-spec 8）。
+   * 端到端：打开设置窗口，等设置页来取快照，经设置窗口的更新路径切换一次「¥ 转换」并等小窗的配置带回新值，再改回原值。
+   * 验证的是 settings.get / settings.update 和配置重新应用这一圈（V0.1.6 design-spec 8）。
    */
   async #e2eSettings(): Promise<{ ok: boolean; data: Record<string, unknown>; error?: ErrorInfo }> {
     const settings = this.#settingsWindow
@@ -1095,33 +1145,63 @@ export class CompanionApp {
 
   // ───────────────────────────── 退出 ─────────────────────────────
 
-  /** 所有退出路径共用一次写回：stdin 结束、shutdown 请求、before-quit、信号可能先后到达。 */
+  /** 已经开始退出。写成方法：await 之后状态可能变了，直接读属性会被类型收窄。 */
+  #exiting(): boolean {
+    return this.#quitting
+  }
+
+  #autostartOptions(): { root: string; home?: string } {
+    return { root: this.#args.root, ...(this.#home === undefined ? {} : { home: this.#home }) }
+  }
+
+  /**
+   * 所有退出路径共用一次写回：shutdown 请求、before-quit、信号可能先后到达。
+   * 库的写入也在本进程里，所以还要等已经发出的请求做完：刚点的保存不在写到一半时断掉。
+   */
   #beginExit(reason: string, flushMs: number | null): Promise<void> {
     if (this.#exitFlush !== null) return this.#exitFlush
     this.#quitting = true
     this.#logger.info('exit.begin', { reason })
     this.#exitFlush = flushMs === null
-      ? Promise.resolve()
+      ? withTimeout(this.#backend.idle(), this.#timings.signalFlushMs, undefined)
       : withTimeout(Promise.allSettled([
         this.#flush.flush(flushMs).then((result) => { this.#logger.info('exit.flush', { result }) }),
         this.#entryEditor?.flushForExit() ?? Promise.resolve(),
-      ]).then(() => {}), flushMs, undefined)
+      ]).then(() => this.#backend.idle()), flushMs, undefined)
     return this.#exitFlush
   }
 
-  #exitNow(code: number): void {
+  async #exitNow(code: number, bye: ByeReason | null, relaunch = false): Promise<void> {
     if (this.#finalized) return
     this.#finalized = true
     this.#quitting = true
+    // 上面的等待可能超时了，草稿还有没写完的：先同步写掉，再做别的（发信号的一方随时可能 SIGKILL）。
+    this.#backend.flushDraftsSync()
+    this.#cleanup()
+    try {
+      await this.#server.stop(bye)
+    } catch (error) {
+      this.#logger.warn('exit.step-failed', { step: 'host-server', error: errorCode(error) })
+    }
+    // 等对方收完 bye 的这一小段时间里界面仍可能存了一次。放锁之后就不能再写了。
+    this.#backend.flushDraftsSync()
+    try {
+      await this.#locks?.release()
+    } catch (error) {
+      this.#logger.warn('exit.step-failed', { step: 'lock', error: errorCode(error) })
+    }
+    if (relaunch) this.#platform.relaunch(relaunchArgs(this.#platform.argv))
+    this.#logger.info('exit', { code, relaunch, ms: this.#platform.now() - this.#startedAt })
+    this.#platform.exit(code)
+  }
+
+  #cleanup(savePrefs = true): void {
     const steps: [string, () => void][] = [
       ['timers', () => {
-        for (const timer of [this.#parentTimer, this.#heldTimer]) {
-          if (timer !== null) clearInterval(timer)
-        }
+        if (this.#heldTimer !== null) clearInterval(this.#heldTimer)
         for (const timer of [this.#hideTimer, this.#trayTimer, this.#smokeTimer]) {
           if (timer !== null) clearTimeout(timer)
         }
-        this.#parentTimer = null
         this.#heldTimer = null
         this.#hideTimer = null
         this.#trayTimer = null
@@ -1135,7 +1215,7 @@ export class CompanionApp {
         this.#events.dispose()
       }],
       ['prefs', () => {
-        this.#prefs.flushSync()
+        if (savePrefs) this.#prefs.flushSync()
       }],
       ['shortcuts', () => {
         this.#shortcuts.dispose()
@@ -1143,9 +1223,6 @@ export class CompanionApp {
       }],
       ['tray', () => {
         this.#tray?.destroy()
-      }],
-      ['link', () => {
-        this.#peer.close()
       }],
     ]
     for (const [step, run] of steps) {
@@ -1155,7 +1232,5 @@ export class CompanionApp {
         this.#logger.warn('exit.step-failed', { step, error: errorCode(error) })
       }
     }
-    this.#logger.info('exit', { code, ms: this.#platform.now() - this.#startedAt })
-    this.#platform.exit(code)
   }
 }

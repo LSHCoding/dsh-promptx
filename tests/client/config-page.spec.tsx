@@ -821,14 +821,6 @@ describe('整页状态', () => {
     expect(screen.getByRole('status').textContent).toBe('连不上 PromptX 插件（连接断开了（Failed to fetch）），正在重试…')
   })
 
-  it('另一个 dsh 进程在为这个 profile 运行 PromptX：整页只显示说明', () => {
-    renderPage(makeStatus({ instance: 'duplicate' }))
-    expect(screen.getByRole('status').textContent).toContain('另一个 dsh 进程已在为这个 profile 运行 PromptX')
-    expect(screen.queryByRole('button')).toBeNull()
-    expect(screen.queryByRole('switch')).toBeNull()
-    expect(screen.queryByRole('textbox')).toBeNull()
-  })
-
   it('连接中断时保留上次的状态，并提示正在重连', () => {
     renderPage(makeStatus(), { error: { code: 'promptx/channel/timeout' } })
     expect(screen.getByText('和 PromptX 插件的连接断了，正在重连；下面显示的可能不是最新状态。')).toBeTruthy()

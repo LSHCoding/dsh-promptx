@@ -4,7 +4,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useSyncExternalStore, type KeyboardEvent, type ReactElement, type ReactNode } from 'react'
 import { errorReason, translate, type MessageKey } from '../../../shared/i18n/index.ts'
 import { SETTINGS_SECTIONS } from '../../../shared/settings.ts'
-import type { PromptxConfig, RuntimeSource, SettingsData, SettingsSection } from '../../../shared/types.ts'
+import type { AppConfig, SettingsData, SettingsSection } from '../../../shared/types.ts'
 import { COPY_AND_HIDE_SHORTCUT } from '../../../shared/window-shortcuts.ts'
 import { applyAppearance } from '../appearance.ts'
 import { Icon, Spinner, type IconName } from '../components/icons.tsx'
@@ -33,7 +33,7 @@ interface SectionProps {
   controller: SettingsController
   state: SettingsState
   data: SettingsData
-  config: PromptxConfig
+  config: AppConfig
   t: (key: MessageKey, params?: Readonly<Record<string, string | number>>) => string
 }
 
@@ -480,39 +480,14 @@ function OptimizeSection({ controller, state, data, t }: SectionProps): ReactEle
   )
 }
 
-const RUNTIME_SOURCES: ReadonlyArray<{ value: RuntimeSource; label: MessageKey }> = [
-  { value: 'auto', label: 'settings.about.sourceAuto' },
-  { value: 'mirror', label: 'settings.about.sourceMirror' },
-  { value: 'official', label: 'settings.about.sourceOfficial' },
-]
-
-function AboutSection({ controller, state, data, config, t }: SectionProps): ReactElement {
-  const id = useId()
+function AboutSection({ controller, state, data, t }: SectionProps): ReactElement {
   const electron = state.snapshot?.electronVersion ?? data.runtime.version
   return (
     <>
       <Group title={t('settings.about.appGroup')}>
         <Row label={t('settings.about.version')}><span className="px-settings-value">{data.hostVersion}</span></Row>
         <Row label={t('settings.about.runtime')}><span className="px-settings-value">{t('settings.about.runtimeValue', { version: electron })}</span></Row>
-        <Row label={t('settings.about.profile')}><span className="px-settings-value">{data.profile}</span></Row>
-      </Group>
-      <Group title={t('settings.about.sourceGroup')}>
-        <Row label={t('settings.about.source')} labelFor={`${id}-source`} hint={t('settings.about.sourceHint')}>
-          <span className="px-settings-select">
-            <select
-              id={`${id}-source`}
-              value={config.runtimeSource}
-              disabled={state.saving.runtimeSource === true}
-              onChange={(event) => {
-                const next = RUNTIME_SOURCES.find(option => option.value === event.target.value)
-                if (next !== undefined) controller.setRuntimeSource(next.value)
-              }}
-            >
-              {RUNTIME_SOURCES.map(option => <option key={option.value} value={option.value}>{t(option.label)}</option>)}
-            </select>
-            <Icon name="chevron" size={14} className="px-settings-select-chevron" />
-          </span>
-        </Row>
+        <Row label={t('settings.about.profile')}><span className="px-settings-value">{state.snapshot?.config?.dsh?.profile ?? '—'}</span></Row>
       </Group>
       <Group title={t('settings.about.dshGroup')}>
         <Row label={t('settings.about.pluginPage')} hint={t('settings.about.pluginPageHint')}>

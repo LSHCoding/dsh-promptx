@@ -91,6 +91,8 @@ export interface CompanionPlatform {
   now(): number
   whenReady(): Promise<void>
   exit(code: number): void
+  /** 本进程退出后用这些参数再启动一次。 */
+  relaunch(args: string[]): void
   /** macOS：app.setActivationPolicy('accessory') 并隐藏 Dock 图标。其他平台什么都不做。 */
   becomeAccessory(): void
   /** 只有「编辑」菜单的应用菜单：没有 Dock 图标的应用也要能用 ⌘C、⌘V、⌘A。 */
@@ -124,7 +126,12 @@ export interface CompanionPlatform {
   chooseDirectory(window: MainWindow, options: ChooseDirectoryOptions): Promise<string | null>
   /** 建不出来（例如桌面环境没有托盘）时返回 null。 */
   createTray(onAction: (action: TrayAction) => void): TrayHandle | null
+  /** macOS：小程序已经在运行，用户又打开了启动入口。 */
+  onActivate(listener: () => void): void
+  /** 又启动了一个小程序（它随即自己退出），参数是它的 argv。 */
+  onSecondInstance(listener: (argv: readonly string[]) => void): void
   onBeforeQuit(listener: (prevent: () => void) => void): void
+  /** 只在 app ready 之后调用：Electron 自己也处理 SIGTERM、SIGINT，在 ready 之前挂的监听会被它盖掉。 */
   onSignal(listener: (signal: string) => void): void
   isProcessAlive(pid: number): boolean
 }

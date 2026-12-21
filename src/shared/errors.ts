@@ -1,4 +1,4 @@
-// 业务错误码。Host 抛出 PromptxError，经协议传到小程序，小窗按错误码取文案（shared/i18n 的 `error.<code>`）。
+// 业务错误码。处理请求的一端抛出 PromptxError，经协议传回来，小窗按错误码取文案（shared/i18n 的 `error.<code>`）。
 // 新增错误码时同时在两份文案字典里加上文案；测试会检查每个错误码都有文案。
 
 import type { ErrorInfo } from './types.ts'
@@ -59,7 +59,8 @@ export const ERROR_CODES = [
   'promptx/companion/exited',
   'promptx/companion/heartbeat-lost',
   'promptx/companion/renderer-gone',
-  'promptx/instance/duplicate',
+  // 没有连着的 dsh，用不了要靠它的功能（优化、生成标题标签）
+  'promptx/dsh/offline',
   // 通用
   'promptx/internal',
   'promptx/channel/closed',

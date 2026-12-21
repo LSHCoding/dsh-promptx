@@ -1,17 +1,17 @@
 // 设置窗口（V0.1.6 design-spec 1、5）：主窗口的子窗口，只有一个实例。
 //
-// - 配置和说明由 Host 的 settings.get 提供；改动经 settings.update 交给 Host，和 dsh 配置页走同一套校验和写入。
-//   主进程把 Host 的数据和自己知道的快捷键登记结果、Electron 版本、外观合成一份快照推给设置页。
+// - 配置和说明由 settings.get 提供；改动经 settings.update 提交，和 dsh 配置页走同一套校验和写入（backend.ts）。
+//   这里把它和快捷键登记结果、Electron 版本、外观、开机自启合成一份快照推给设置页。
 // - 主窗口隐藏时设置窗口一起关闭，再呼出小窗时不自动回来：设置没有未保存的内容（优化指令在失焦和隐藏时提交），
 //   这样呼出后焦点总在主窗口的编辑区，不打断「呼出 → 编辑 → 复制 → 隐藏」。
-// - 「打开」库目录用 Host 给的生效库目录，不收设置页传来的路径。
+// - 「打开」库目录用生效的库目录，不收设置页传来的路径。
 
 import type { BridgeResult, ResolvedConfig, SettingsSnapshot } from '../../shared/bridge.ts'
 import { toErrorInfo } from '../../shared/errors.ts'
 import { translate } from '../../shared/i18n/index.ts'
 import type { CompanionRequests } from '../../shared/protocol.ts'
 import { RpcError } from '../../shared/rpc.ts'
-import type { ConfigUpdateResult, ErrorInfo, PromptxConfig, SettingsData, SettingsSection, ShortcutStatus } from '../../shared/types.ts'
+import type { AppConfig, ConfigUpdateResult, ErrorInfo, SettingsData, SettingsSection, ShortcutStatus } from '../../shared/types.ts'
 import { WINDOW_BACKGROUND } from './appearance.ts'
 import type { CompanionLogger } from './logger.ts'
 import { centerOver } from './placement.ts'
@@ -32,6 +32,11 @@ export interface SettingsWindowOptions {
   request<M extends SettingsMethod>(method: M, params: CompanionRequests[M]['params']): Promise<CompanionRequests[M]['result']>
   /** 「在 DeepSeek Harness 中打开」：原来的设置流程，由 app.ts 打开 dsh 并隐藏小窗。 */
   openInDsh(): Promise<BridgeResult<{ navigated: boolean }>>
+  autostart: {
+    state(): SettingsSnapshot['autostart']
+    /** 改不了时抛错。 */
+    set(enabled: boolean): void
+  }
   logger: CompanionLogger
 }
 
@@ -102,7 +107,7 @@ export class SettingsWindowManager {
     return { ok: true, value: this.snapshot() }
   }
 
-  /** 重新向 Host 取数并推给设置页。窗口没打开时不取，下次打开时再取。同时只取一次，期间再要求就在结束后补一次。 */
+  /** 重新取数并推给设置页。窗口没打开时不取，下次打开时再取。同时只取一次，期间再要求就在结束后补一次。 */
   refresh(): Promise<void> {
     if (!this.active || this.disposed) return Promise.resolve()
     if (this.fetching !== null) {
@@ -134,7 +139,7 @@ export class SettingsWindowManager {
     this.publish()
   }
 
-  async update(patch: Partial<PromptxConfig>): Promise<BridgeResult<ConfigUpdateResult>> {
+  async update(patch: Partial<AppConfig>): Promise<BridgeResult<ConfigUpdateResult>> {
     if (this.disposed) return { ok: false, error: closed }
     let result: ConfigUpdateResult
     try {
@@ -144,7 +149,7 @@ export class SettingsWindowManager {
       this.options.logger.warn('settings.update-failed', { code: info.code })
       return { ok: false, error: info }
     }
-    // dsh 的 settings.update 在新值应用到插件之后才返回（dsh-config-editor 的 edit），这时再取一次就是写入之后的配置。
+    // settings.update 写入之后才返回，这时再取一次就是写入之后的配置。
     // 等这次取数推给设置页之后再回复：页面收到回复时手里已经是最新快照，可以直接去掉自己的提交值，
     // 两处几乎同时改同一项时，界面立刻显示最后写入的那个值（V0.1.6 追加 2）。
     if (result.ok) await this.refreshAfterWrite()
@@ -190,6 +195,19 @@ export class SettingsWindowManager {
     return this.options.openInDsh()
   }
 
+  setAutostart(enabled: boolean): BridgeResult<null> {
+    try {
+      this.options.autostart.set(enabled)
+    } catch (error) {
+      const info = errorInfoOf(error)
+      this.options.logger.warn('settings.autostart-failed', { code: info.code })
+      return { ok: false, error: { code: 'promptx/settings/unavailable' } }
+    }
+    this.options.logger.info('settings.autostart', { enabled })
+    this.publish()
+    return { ok: true, value: null }
+  }
+
   setRecording(active: boolean): void {
     this.recordingShortcut = active
   }
@@ -230,6 +248,7 @@ export class SettingsWindowManager {
       error: this.error,
       shortcut: this.options.shortcut(),
       electronVersion: this.options.platform.electronVersion,
+      autostart: this.options.autostart.state(),
       config: this.options.config(),
       section: this.section,
     }

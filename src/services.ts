@@ -1,8 +1,17 @@
-// Host 内部各服务的接口。index.ts 只做组装：按这些接口创建服务，把小程序的协议请求分发给它们，
-// 把 dsh 的服务（存储、模型、设置、路由）接进来。各服务的实现在对应的功能域目录里。
+// 各服务的接口，实现在对应的功能域目录里。库和草稿由小程序主进程使用（app/main/backend.ts），
+// 优化、运行时、小程序连接由 Host 使用（host.ts）。这里只有类型，小程序 import 它不会带进 dsh 的代码。
 
 import type { Logger } from '@deepseek-ai/cordis'
-import type { CompanionNotifications, CompanionRequests, HelloResult, HostNotifications, HostRequests } from './shared/protocol.ts'
+import type { AppBuild } from './local/app-build.ts'
+import type {
+  AgentRequests,
+  AuthResult,
+  CompanionNotifications,
+  CompanionRequests,
+  HostNotifications,
+  HostRequests,
+  ShutdownReason,
+} from './shared/protocol.ts'
 import type { RpcPeer } from './shared/rpc.ts'
 import type {
   CompanionState,
@@ -29,7 +38,7 @@ export type HostLogger = Pick<Logger, 'debug' | 'info' | 'warn' | 'error'>
 
 export interface LibraryServiceOptions {
   /**
-   * 当前库目录（配置变了会返回新值），正常是绝对路径。手改补丁文件写进去的相对路径不按当前目录解析、原样传进来，
+   * 当前库目录（配置变了会返回新值），正常是绝对路径。手改设置文件写进去的相对路径不按当前目录解析、原样传进来，
    * 库服务据此报 library-dir-relative（审查 H5）。
    */
   getRoot: () => string
@@ -46,8 +55,7 @@ export interface LibraryServiceOptions {
   /** 扫描时要跳过的目录（realpath）：dsh 数据目录、已知技能目录、`<dsh>/promptx`。 */
   skipRealpaths?: () => readonly string[]
   /**
-   * 跨进程锁所在的目录，Host 传 `<dsh>/promptx/locks`（用到时才建）。同一个 DSH_HOME 下的所有 profile 共用，
-   * 协调范围和实例锁、全局快捷键锁相同。回收站记录锁是其中的 `trash-<回收站目录 realpath 的哈希>.lock`，
+   * 跨进程锁所在的目录，传 `<dsh>/promptx/locks`（用到时才建），和单实例锁、全局快捷键锁在一起。回收站记录锁是其中的 `trash-<回收站目录 realpath 的哈希>.lock`，
    * 不放进库目录：库里的东西可能来自共享仓库或同步工具，预先放好的锁文件能让删除、恢复和之后的保存全部卡住（审查 SEC-03）。
    * 已知限制：不同 DSH_HOME 的 dsh 共用同一个库时，彼此的回收站记录读改写不互相协调。
    */
@@ -60,7 +68,7 @@ export interface LibraryApi {
   createFolder(name: string, libraryDir: string): Promise<{ folder: string }>
   deleteFolder(folder: string, libraryDir: string): Promise<{ trashFile: string }>
   read(relPath: string): Promise<LibraryReadResult>
-  /** requestId：新建文件时用于去重，同一个 requestId 重发返回已经建好的文件（Host 进程内记住最近的 100 个）。 */
+  /** requestId：新建文件时用于去重，同一个 requestId 重发返回已经建好的文件（进程内记住最近的 100 个）。 */
   save(params: CompanionRequests['library.save']['params']): Promise<SaveResult>
   updateMeta(params: CompanionRequests['library.updateMeta']['params']): Promise<MetaResult>
   delete(relPath: string): Promise<{ trashFile: string }>
@@ -71,20 +79,16 @@ export interface LibraryApi {
   reset(): void
 }
 
-// ───────────────────────────── 草稿（src/draft/service.ts） ─────────────────────────────
+// ───────────────────────────── 草稿（src/draft/file-store.ts） ─────────────────────────────
 
-/**
- * 草稿存储。每个 profile 一个 layout: 'single' 的存储单元（名字是 profile 名哈希），记录损坏、版本不认识、
- * 读不出来时打开失败（fail closed），不会被当成「没有记录」（design-spec 4.5）。
- * 存储单元在第一次 load() 时打开，失败后下一次 load() 重试（小窗的「重试」）。
- */
+/** 草稿存取。记录损坏、版本不认识、读不出来时一律失败（fail closed），不会被当成「没有记录」（design-spec 4.5）。 */
 export interface DraftApi {
-  /** 没有记录时返回 null；打不开或记录不合法时抛 PromptxError('promptx/draft/unreadable')。成功后才允许 save。 */
+  /** 没有记录时返回 null；读不出来或记录不合法时抛 PromptxError('promptx/draft/unreadable')，可以再调用一次重试。成功后才允许 save。 */
   load(): Promise<DraftRecord | null>
-  /** 还没有成功 load 过、或存储单元不可用时抛 promptx/draft/unreadable；写入失败抛 promptx/draft/write-failed。 */
+  /** 还没有成功 load 过时抛 promptx/draft/unreadable；写入失败抛 promptx/draft/write-failed。 */
   save(input: CompanionRequests['entryDraft.save']['params']): Promise<{ updatedAt: string }>
-  /** 等在途写入完成后关闭。 */
-  close(): Promise<void>
+  /** 进程马上退出时调用：还有保存没写完，就同步写完最新的一份。写不进去时抛系统错误。 */
+  flushSync(): void
 }
 
 // ───────────────────────────── 优化（src/optimize/service.ts） ─────────────────────────────
@@ -192,36 +196,52 @@ export interface RuntimeApi {
   dispose(): void
 }
 
-// ───────────────────────────── 小程序进程（src/companion/supervisor.ts） ─────────────────────────────
+// ───────────────────────────── 小程序进程（src/companion/connector.ts） ─────────────────────────────
 
 /** Host 一侧的协议端：发 Host 的请求和通知，处理小程序的请求和通知。 */
-export type HostPeer = RpcPeer<HostRequests, HostNotifications, CompanionRequests, CompanionNotifications>
+export type HostPeer = RpcPeer<HostRequests, HostNotifications, AgentRequests, CompanionNotifications>
 
 export interface LaunchSpec {
   executable: string
   args: string[]
   env: Record<string, string>
+  cwd: string
 }
 
-export interface SupervisorOptions {
-  /** 每次启动前调用：确保运行时可用并给出启动命令（运行时没准备好时会等待）。stop() 时 signal 被中止。 */
+/** 本进程启动的小程序怎么结束的。error：进程根本没起来的原因。 */
+export interface CompanionExit {
+  code: number | null
+  signal: string | null
+  error?: string
+}
+
+export interface ConnectorOptions {
+  /** `<dsh 数据目录>/promptx` */
+  root: string
+  /** 本 profile 的名字，小程序显示用。 */
+  profile: string
+  /** 插件包里的小程序版本和构建号（readAppBuild(resolveAppDir())），据此决定要不要更新正在运行的小程序。 */
+  readBuild: () => AppBuild
+  /** 启动或更新之前调用：确保运行时可用、安装副本、写启动入口，给出启动命令（运行时没准备好时会等待）。stop() 时 signal 被中止。 */
   prepareLaunch: (signal: AbortSignal) => Promise<LaunchSpec>
-  /** 进程启动后（拿到 pid）和退出后调用，用于登记、释放运行时租约。 */
-  onProcess?: (event: { type: 'spawned'; pid: number } | { type: 'exited'; pid: number }) => void
-  /**
-   * 每次建立新连接时调用，用来注册请求和通知的处理函数（每个新 peer 都要注册一遍）。
-   * hello 由监管器自己处理（核对协议版本、标记 running），不要在这里注册。
-   */
+  /** 每次启动进程之前调用，这时已经确认没有小程序在运行（首次导入旧数据）。 */
+  beforeSpawn?: () => Promise<void>
+  /** 认证通过后和小程序进程退出后调用，用于登记、释放运行时租约。close() 之后不再报告退出：小程序还在用运行时。 */
+  onProcess?: (event: { type: 'connected'; pid: number; electron: string } | { type: 'exited'; pid: number }) => void
+  /** 每次建立新连接时调用，用来注册请求和通知的处理函数（每个新 peer 都要注册一遍）。这时还不能发请求和通知。 */
   attach: (peer: HostPeer) => void
-  /** 生成 hello 的回复（协议版本由监管器核对，这里只需要给出配置）。 */
-  helloResult: () => Omit<HelloResult, 'protocol'>
-  /** 握手完成（hello 已回复）后调用。 */
-  onReady?: (peer: HostPeer) => void
+  /** 连上并决定使用这个小程序之后调用（state 已经是 running）。 */
+  onReady?: (peer: HostPeer, app: AuthResult) => void
   onStateChange?: (state: CompanionState, error: ErrorInfo | undefined) => void
   logger?: HostLogger
   /** 时序参数（毫秒），测试时调小。 */
   timings?: {
-    handshakeMs?: number
+    connectMs?: number
+    startWaitMs?: number
+    startPollMs?: number
+    reconnectWaitMs?: number
+    reconnectPollMs?: number
+    watchMs?: number
     heartbeatMs?: number
     heartbeatTimeoutMs?: number
     heartbeatMissLimit?: number
@@ -232,21 +252,25 @@ export interface SupervisorOptions {
     exitWaitMs?: number
     killWaitMs?: number
   }
+  /** 测试时替换：启动进程。 */
+  spawn?: (spec: LaunchSpec, onExit: (exit: CompanionExit) => void) => { pid: number | undefined }
+  /** 测试时替换：读一个进程的完整命令行，读不到时为 null。 */
+  commandLine?: (pid: number) => Promise<string | null>
 }
 
-export interface SupervisorApi {
+export interface ConnectorApi {
   state(): CompanionState
   error(): ErrorInfo | undefined
   /** 是否因为连续失败停止了自动重启。 */
   restartsExhausted(): boolean
-  /** 当前已握手的 peer；没有时为 null。 */
+  /** 当前可用的连接；没有时为 null。 */
   peer(): HostPeer | null
-  /** 当前小程序进程号；没有进程时为 undefined。 */
+  /** 当前连着的小程序进程号；没有时为 undefined。 */
   pid(): number | undefined
   start(): void
-  /** 停止（总时长受 timings 控制，默认 ≤ 4 秒）。之后不会自动重启，start() 可以再启动。 */
-  stop(reason: string): Promise<void>
-  /** 停止，并且之后的 start()、restart() 都不再启动进程（插件卸载时用）。 */
+  /** 请小程序退出并等它结束。之后不会自动启动，start() 可以再启动；用户自己打开了小程序时照样连上。 */
+  stop(reason: ShutdownReason): Promise<void>
+  /** 断开并停止所有后台任务，之后的 start()、restart() 都不起作用（插件停用、dsh 退出）。不结束小程序。 */
   close(reason: string): Promise<void>
   /** 手动重启：重置失败计数。等待停止期间又有人调用 stop() 或 close() 时不再启动。 */
   restart(): Promise<void>

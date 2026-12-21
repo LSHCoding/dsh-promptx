@@ -170,7 +170,6 @@ function toActionResult(outcome: PostOutcome): ActionResult {
 const RUNTIME_STATES: readonly RuntimeState[] = ['unsupported', 'missing', 'downloading', 'extracting', 'ready', 'failed']
 const COMPANION_STATES: readonly CompanionState[] = ['stopped', 'waiting-runtime', 'starting', 'running', 'restarting', 'failed']
 const RUNTIME_SOURCES: readonly RuntimeSource[] = ['auto', 'mirror', 'official']
-const INSTANCE_STATES: readonly PanelStatus['instance'][] = ['active', 'duplicate']
 const FIELD_ERRORS: readonly ConfigFieldError[] = [
   'library-dir-relative', 'library-dir-reserved', 'library-dir-skills', 'shortcut-invalid', 'window-shortcut-invalid', 'shortcut-conflict', 'value-invalid',
 ]
@@ -271,11 +270,11 @@ function parseNavigate(value: unknown): PanelStatus['navigate'] {
 /** 检查长轮询拿到的状态。核心字段（序号、配置、运行时、小程序、实例）不对时返回 null；次要字段缺了用空值。 */
 export function parsePanelStatus(value: unknown): PanelStatus | null {
   if (!isRecord(value)) return null
-  const { seq, instance, defaultInstruction, companionPid } = value
+  const { seq, defaultInstruction, companionPid } = value
   const config = parseConfig(value.config)
   const runtime = parseRuntime(value.runtime)
   const companion = parseCompanion(value.companion)
-  if (!isFiniteNumber(seq) || config === null || runtime === null || companion === null || !oneOf(instance, INSTANCE_STATES)) return null
+  if (!isFiniteNumber(seq) || config === null || runtime === null || companion === null) return null
   const instructions = isRecord(defaultInstruction) ? defaultInstruction : {}
   const status: PanelStatus = {
     seq,
@@ -288,7 +287,6 @@ export function parsePanelStatus(value: unknown): PanelStatus | null {
     shortcut: parseShortcut(value.shortcut),
     navigate: parseNavigate(value.navigate),
     platform: stringOr(value.platform, ''),
-    instance,
   }
   if (isFiniteNumber(companionPid)) status.companionPid = companionPid
   return status

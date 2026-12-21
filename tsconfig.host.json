@@ -9,8 +9,10 @@
     "src/shared/**/*.ts",
     "src/library/**/*.ts",
     "src/draft/**/*.ts",
+    "src/settings/**/*.ts",
     "src/optimize/**/*.ts",
     "src/companion/**/*.ts",
+    "src/local/**/*.ts",
     "src/web/**/*.ts"
   ]
 }

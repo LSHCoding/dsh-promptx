@@ -7,7 +7,7 @@
 //   有页面在线时浏览器窗口带不到前台，返回 null，小程序先提示「已在 dsh 页面打开 PromptX 设置」再隐藏。
 // 带口令的地址由 dsh-host-authentication-token 在 webServer 的 'webserver/entry-url' 事件里提供（dsh 0.2.2-rc.2 起
 // Connection 去掉了带口令地址的方法），取法见 loginEntryUrl。
-// 带口令的地址只经标准输入输出交给小程序，这里不记日志。
+// 带口令的地址只经认证过的本机 socket 交给小程序，这里不记日志。
 
 import type { StatusStore } from './status-store.ts'
 

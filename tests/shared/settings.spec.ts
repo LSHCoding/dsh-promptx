@@ -11,13 +11,13 @@ describe('settings sections', () => {
 
 describe('sanitizeSettingsPatch', () => {
   it('passes a well-typed patch through unchanged', () => {
-    const patch = { convertYen: false, globalShortcut: 'Control+Alt+P', libraryDir: '', runtimeSource: 'mirror' }
+    const patch = { convertYen: false, globalShortcut: 'Control+Alt+P', libraryDir: '' }
     expect(sanitizeSettingsPatch(patch)).toEqual(patch)
   })
 
   it('covers every config field with a value type', () => {
     expect(Object.keys(SETTINGS_FIELD_KINDS).sort()).toEqual([
-      'confirmDelete', 'convertMiddleDot', 'convertYen', 'globalShortcut', 'hideOnBlur', 'libraryDir', 'optimizeInstruction', 'runtimeSource',
+      'confirmDelete', 'convertMiddleDot', 'convertYen', 'globalShortcut', 'hideOnBlur', 'libraryDir', 'optimizeInstruction',
       'shortcutChat', 'shortcutClear', 'shortcutClose', 'shortcutLibrary', 'shortcutOptimize', 'shortcutSave', 'shortcutSettings',
     ])
   })
@@ -26,7 +26,7 @@ describe('sanitizeSettingsPatch', () => {
     class Patch { convertYen = true }
     for (const bad of [
       null, undefined, 'x', 3, [], {}, new Patch(), Object.create({ convertYen: true }) as unknown,
-      { convertYen: 'false' }, { libraryDir: 42 }, { unknownField: '' }, { constructor: 'x' }, { optimizeInstruction: 'x'.repeat(200_001) },
+      { convertYen: 'false' }, { libraryDir: 42 }, { unknownField: '' }, { runtimeSource: 'mirror' }, { constructor: 'x' }, { optimizeInstruction: 'x'.repeat(200_001) },
     ]) {
       expect(sanitizeSettingsPatch(bad), JSON.stringify(bad)?.slice(0, 40)).toBeNull()
     }

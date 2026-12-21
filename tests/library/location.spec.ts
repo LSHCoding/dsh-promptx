@@ -1,15 +1,15 @@
 import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { checkLibraryDir, resolveLibraryDir } from '../../src/config.ts'
+import { checkLibraryDir, resolveLibraryDir } from '../../src/settings/location.ts'
 import { RECORD_FILE } from '../../src/library/trash.ts'
 import { exists, installCrashTraps, listAll, makeService, promptFile, readText, sha256Of, snapshotTree, useTempDirs, writeTree } from './helpers.ts'
 
 installCrashTraps()
 const temp = useTempDirs()
 
-// 库目录的位置限制（需求 L-01、S-01、7.10；design-spec 7.4）。字面规则在 config.ts 的 checkLibraryDir，
-// 需要读文件系统的部分由 Host 经 checkRoot 传进库服务；库服务自己负责按 realpath 跳过 dsh 自己的目录（审查意见 S13）。
+// 库目录的位置限制（需求 L-01、S-01、7.10；design-spec 7.4）。字面规则在 settings/location.ts 的 checkLibraryDir，
+// 需要读文件系统的部分由调用方经 checkRoot 传进库服务；库服务自己负责按 realpath 跳过 dsh 自己的目录（审查意见 S13）。
 const home = process.platform === 'win32' ? 'C:\\Users\\me' : '/home/me'
 const dshHome = join(home, '.dsh')
 const ctx = { dshHome, defaultLibrary: join(dshHome, 'promptx', 'library'), home, platform: 'linux' }

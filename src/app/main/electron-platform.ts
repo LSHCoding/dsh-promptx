@@ -50,6 +50,9 @@ export function createElectronPlatform(options: ElectronPlatformOptions): Compan
     exit: (code) => {
       app.exit(code)
     },
+    relaunch: (args) => {
+      app.relaunch({ args })
+    },
     becomeAccessory: () => {
       if (!mac) return
       app.setActivationPolicy('accessory')
@@ -119,6 +122,16 @@ export function createElectronPlatform(options: ElectronPlatformOptions): Compan
       return result.canceled ? null : result.filePaths[0] ?? null
     },
     createTray: onAction => createTray(appDir, onAction, logger),
+    onActivate: (listener) => {
+      app.on('activate', () => {
+        listener()
+      })
+    },
+    onSecondInstance: (listener) => {
+      app.on('second-instance', (_event, argv) => {
+        listener(argv)
+      })
+    },
     onBeforeQuit: (listener) => {
       app.on('before-quit', (event) => {
         listener(() => {

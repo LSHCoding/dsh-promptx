@@ -1,8 +1,8 @@
 // 草稿记录的校验（需求 6.5、E-02，技术方案 4.5、7.5）。
 //
-// dsh 的存储服务在打开存储单元时对每条记录调用 `schema.parse()`，只要求有这一个方法，
-// 所以这里自己写校验，以 `{ parse }` 的形式交给 `domainTable`，不为此引入 zod。
-// 校验不过就抛错：存储服务把它报成 invalid-record，Host 再报 `promptx/draft/unreadable`，
+// 草稿文件（draft/file-store.ts）读写时都用它。首次导入读旧草稿时，dsh 的存储服务对每条记录调用 `schema.parse()`，
+// 只要求有这一个方法，所以以 `{ parse }` 的形式交给 `domainTable`，不为此引入 zod。
+// 校验不过就抛错，读的一方报 `promptx/draft/unreadable`，
 // 小窗保持不可编辑、不覆盖原记录（F-01）。错误信息会进日志，所以只写字段名，不带任何字段的值。
 
 import type { Binding, DraftRecord, EntryMetadataDraft, TextSelection } from './types.ts'
