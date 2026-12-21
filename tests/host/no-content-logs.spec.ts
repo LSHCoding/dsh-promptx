@@ -67,6 +67,7 @@ describe.skipIf(process.platform === 'win32')('no prompt content in logs (N-02)'
     const status = await h.status()
     // 重启一次，走到退出前写回草稿那一步。
     expect((await h.post('/api/dsh-promptx/companion', { action: 'restart' })).status).toBe(200)
+    await waitFor(async () => (await h.events()).some(line => line.endsWith(' flush ok')), 'flush')
     await fiber.dispose()
 
     const events = await h.events()

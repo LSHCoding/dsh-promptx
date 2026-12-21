@@ -144,6 +144,19 @@ describe('acquireInstanceLock', () => {
     if (lock.acquired) await lock.release()
   })
 
+  it('clears a fresh takeover claim at once when the process that made it is dead (P8)', async () => {
+    const path = await lockPath()
+    const dead = await deadPid()
+    await acquireInstanceLock(path, dead)
+    const claim = `${path}.takeover-${createHash('sha256').update(`${dead}\n`).digest('hex').slice(0, 16)}`
+    await writeFile(claim, `${dead}\n`)
+    const started = Date.now()
+    const lock = await acquireInstanceLock(path)
+    expect(lock.acquired).toBe(true)
+    expect(Date.now() - started).toBeLessThan(500)
+    if (lock.acquired) await lock.release()
+  })
+
   it('only releases its own lock', async () => {
     const path = await lockPath()
     const lock = await acquireInstanceLock(path)

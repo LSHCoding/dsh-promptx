@@ -444,6 +444,15 @@ export class EntryEditorManager {
     return task
   }
 
+  /**
+   * 进程马上退出：把内存里最新的条目交给草稿层，由随后的 flushDraftsSync 同步写掉。
+   * 不等正在写的那一次：这时已经没有机会等了。
+   */
+  flushForSyncExit(): void {
+    this.writing = null
+    runTask(this.options.logger, 'entry-draft-exit', this.flush())
+  }
+
   applyConfig(): void {
     if (this.state === null) return
     this.state = { ...this.state, config: this.options.config() }

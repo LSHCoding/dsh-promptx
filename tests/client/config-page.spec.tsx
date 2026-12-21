@@ -584,7 +584,7 @@ describe('小窗状态行（需求 5.9、5.11、F-05）', () => {
     expect(screen.getByRole<HTMLButtonElement>('button', { name: '显示小窗' }).disabled).toBe(true)
   })
 
-  it('小程序失败（30 秒内连续 3 次）：显示原因，可以手动「重启小窗」', async () => {
+  it('小程序失败（连续 3 次）：显示原因，可以手动「重启小窗」', async () => {
     const { container, api } = renderPage(withoutPid(makeStatus({
       companion: { state: 'failed', error: { code: 'promptx/companion/exited', detail: 'code 1' }, restartsExhausted: true },
       shortcut: null,
@@ -592,7 +592,7 @@ describe('小窗状态行（需求 5.9、5.11、F-05）', () => {
     expect(statusLine(container)).toBe('没能启动 · 运行时 44.10.2')
     const alert = screen.getByRole('alert')
     expect(alert.textContent).toContain('小窗没能启动：进程意外退出（code 1）')
-    expect(alert.textContent).toContain('30 秒内连续失败了 3 次，已停止自动重启。')
+    expect(alert.textContent).toContain('连续失败了 3 次，已停止自动重启。')
     expect(screen.queryByText(/小窗进程号/)).toBeNull()
     expect(screen.getByRole<HTMLButtonElement>('button', { name: '显示小窗' }).disabled).toBe(true)
 

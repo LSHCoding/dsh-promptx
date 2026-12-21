@@ -146,6 +146,7 @@ export class RuntimeManager implements RuntimeApi {
   readonly #downloadsDir: string
   readonly #leasesDir: string
   readonly #leaseHash: string
+  readonly #launcherScript: () => Promise<string>
   readonly #getSource: () => RuntimeSource
   readonly #profileName: string
   readonly #baseUrls: { mirror: string; official: string }
@@ -193,6 +194,7 @@ export class RuntimeManager implements RuntimeApi {
     this.#downloadsDir = join(this.#root, 'downloads')
     this.#leasesDir = join(this.#root, 'leases')
     this.#leaseHash = safeFileName(options.profile.hash)
+    this.#launcherScript = options.launcherScript ?? (() => Promise.resolve(''))
     this.#getSource = options.getSource
     this.#profileName = options.profile.name
     this.#baseUrls = options.baseUrls ?? { mirror: MIRROR_BASE_URL, official: OFFICIAL_BASE_URL }
@@ -778,19 +780,21 @@ export class RuntimeManager implements RuntimeApi {
   // ───────────────────────────── 清理与租约 ─────────────────────────────
 
   /**
-   * 新版本就绪后（持锁）：删掉既不是当前版本、也没有存活租约的版本目录，残留的 trash-*、已退出进程的 staging-*，
+   * 新版本就绪后（持锁）：删掉既不是当前版本、也没有存活租约、启动入口也没指着的版本目录，残留的 trash-*、已退出进程的 staging-*，
    * 其他版本的 .part，以及已退出进程的租约。删除失败只记日志（design-spec 5.1「清理」）。
    */
   async #cleanup(): Promise<void> {
     try {
       const leases = await this.#readLeases()
       const live = leases.filter(lease => lease.alive)
+      const launcher = await this.#launcherScript()
       for (const entry of await readdir(this.#root, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue
         const version = VERSION_DIR.exec(entry.name)?.[1]
         const garbage = version === undefined
           ? this.#isLeftover(entry.name)
-          : entry.name !== this.#installName && !live.some(lease => lease.version === version || lease.version === entry.name)
+          : entry.name !== this.#installName && !launcher.includes(`/${entry.name}/`)
+            && !live.some(lease => lease.version === version || lease.version === entry.name)
         if (garbage) await this.#removeQuietly(join(this.#root, entry.name))
       }
       const current = `${this.#requireRelease().file}.part`

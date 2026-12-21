@@ -3,7 +3,7 @@
 // Host 只经 `<root>/run/` 的发现文件找到它，平时从不结束它；要它退出时先请它自己退（它要先写草稿）。
 //
 // 改编自本仓库 V0.1.9 的 supervisor.ts，它参照 Azetus/dsh-quorfloat（MIT，Copyright (c) 2026 Azetus）的 src/host/supervisor.ts：
-// 30 秒内 3 次失败后停止重试、按次数取退避、同一时间只有一个心跳在途、失去连接只处理一次。
+// 连续 3 次失败后停止重试、按次数取退避、同一时间只有一个心跳在途、失去连接只处理一次。
 //
 // 每一轮（start、断开后的恢复、停下后的观察）有自己的 AbortSignal，新的一轮开始时上一轮就作废：
 // 每次 await 之后都要看一眼 signal，作废的一轮不能再改状态、再启动进程。
@@ -54,6 +54,13 @@ export const DEFAULT_TIMINGS: Readonly<Timings> = {
 /** 等进程退出时隔多久看一次。它不一定是本进程的子进程，没有退出事件可用。 */
 const EXIT_POLL_MS = 50
 
+/**
+ * close() 之后，等旧的小程序自己退出、等它被信号结束各最多这么久。dsh 退出时整个清理只有 5 秒，
+ * 最坏是 2 秒加两次 0.5 秒。小程序写草稿最多用 1.5 秒。
+ */
+const CLOSE_EXIT_WAIT_MS = 2_000
+const CLOSE_KILL_WAIT_MS = 500
+
 /** 重启解决不了的失败（运行时没准备好、版本不匹配）：停在 failed，不计入重启预算。 */
 class Unrecoverable extends Error {
   readonly info: ErrorInfo
@@ -80,12 +87,15 @@ export class CompanionConnector implements ConnectorApi {
   #state: CompanionState = 'stopped'
   #error: ErrorInfo | undefined
   #exhausted = false
-  /** 重启窗口内的失败时刻。 */
-  #failures: number[] = []
+  /** 连续失败的次数。小程序稳定运行过 restartWindowMs 就重新数。 */
+  #failures = 0
+  #readyAt = 0
   #round = new AbortController()
   /** 认证过的连接。决定使用它之前（可能还要先更新）#ready 为 false。 */
   #connection: CompanionConnection | null = null
   #ready = false
+  /** 当前连接的运行时租约写好了没有。 */
+  #leased: Promise<void> = Promise.resolve()
   #child: Child | null = null
   #heartbeat: NodeJS.Timeout | undefined
   /** 最近一次连上的端点，用来认出「还是刚才那个小程序」。 */
@@ -93,11 +103,18 @@ export class CompanionConnector implements ConnectorApi {
   /** 版本相同、构建号不同时的更新已经做过：每个 Host 只做一次，避免两个装着不同构建的 dsh 来回替换。 */
   #rebuildUpdated = false
   #stopping: Promise<void> | null = null
+  /** 正在结束旧的、启动新的（更新、配置页的重启）。做到一半不能丢下，stop() 和 close() 都要等它。 */
+  #swapping: Promise<void> | null = null
   #startAfterStop = false
   /** close() 之后不再启动：插件卸载和配置页的重启撞在一起时，重启不能在卸载之后又拉起一个进程（审查 H2）。 */
   #closed = false
-  /** 每次 stop() 加一。restart() 据此判断等待期间有没有别人要求停止。 */
-  #stopSeq = 0
+  #closedAt = Infinity
+  /** close() 时完成。 */
+  readonly #closing = new Promise<void>((resolve) => {
+    this.#disposal.signal.addEventListener('abort', () => {
+      resolve()
+    }, { once: true })
+  })
 
   constructor(options: ConnectorOptions) {
     this.#options = options
@@ -141,7 +158,6 @@ export class CompanionConnector implements ConnectorApi {
     if (this.#closed) return Promise.resolve()
     // 以最后一次调用为准：停止之前排队的 start() 作废。
     this.#startAfterStop = false
-    this.#stopSeq += 1
     if (this.#stopping !== null) return this.#stopping
     const stopping = this.#shutdown(reason).finally(() => {
       this.#stopping = null
@@ -154,25 +170,42 @@ export class CompanionConnector implements ConnectorApi {
     return stopping
   }
 
-  close(reason: string): Promise<void> {
-    this.#closed = true
-    this.#startAfterStop = false
-    this.#logger.debug('companion connector closed: %s', reason)
-    this.#disposal.abort()
-    this.#round.abort()
-    this.#dropConnection()?.close()
-    this.#setState('stopped', undefined)
-    return Promise.resolve()
+  /**
+   * 换到一半时先换完再返回：旧的已经请走了，不启动新的，用户就没有小程序可用了。不等新的连上，也不超过 4 秒。
+   */
+  async close(reason: string): Promise<void> {
+    if (!this.#closed) {
+      this.#closed = true
+      this.#closedAt = performance.now()
+      this.#startAfterStop = false
+      this.#logger.debug('companion connector closed: %s', reason)
+      this.#disposal.abort()
+      this.#round.abort()
+      this.#dropConnection()?.close()
+      this.#setState('stopped', undefined)
+    }
+    await Promise.allSettled([this.#swapping, this.#stopping])
   }
 
-  async restart(): Promise<void> {
-    const stopping = this.stop('restart')
-    const seq = this.#stopSeq
-    await stopping
-    // 等待期间又有人要求停止（插件卸载、删除运行时）：以后来的为准，不再启动（审查 H2）。
-    // 两个调用等的是同一个停止过程，不判断的话这里会在对方以为已经停好之后再拉起一个进程。
-    if (seq !== this.#stopSeq) return
-    this.start()
+  /** 不等新的小程序连上就返回；新的启动命令没准备好时旧的照常运行，只记日志。 */
+  restart(): Promise<void> {
+    if (this.#closed) return Promise.resolve()
+    if (this.#stopping !== null || this.#error?.code === 'promptx/companion/protocol-mismatch') {
+      // 停完再启动；或者上次连上的比本插件新：只再连一次，不能把它换成旧的（它写的草稿和设置旧版本不一定认识）。
+      this.start()
+      return Promise.resolve()
+    }
+    // 正在换：再点一次没有别的事可做。放在上面的判断之后：stop() 可能正等着换完，这时要排队再启动。
+    if (this.#swapping !== null) return Promise.resolve()
+    this.#failures = 0
+    this.#exhausted = false
+    if (this.#connection !== null) {
+      this.#begin(signal => this.#prepareAndReplace(signal, 'restart'))
+    } else {
+      this.#setState('starting', undefined)
+      this.#begin(signal => this.#establish(signal, () => this.#tryConnect(signal), true))
+    }
+    return Promise.resolve()
   }
 
   // ───────────────────────────── 每一轮 ─────────────────────────────
@@ -198,14 +231,17 @@ export class CompanionConnector implements ConnectorApi {
 
   /** 手动启动（含重启）：重置失败计数（F-06「手动重启」）。 */
   #freshStart(): void {
-    this.#failures = []
+    this.#failures = 0
     this.#exhausted = false
     this.#setState('starting', undefined)
     this.#begin(signal => this.#establish(signal, () => this.#tryConnect(signal)))
   }
 
-  /** 先用 connect 找正在运行的小程序，没有就启动一个。 */
-  async #establish(signal: AbortSignal, connect: () => Promise<CompanionConnection | null>): Promise<void> {
+  /**
+   * 先用 connect 找正在运行的小程序，没有就启动一个。
+   * endOld：启动之前先结束连不上、但还在的那个（用户点了「重启小窗」）。
+   */
+  async #establish(signal: AbortSignal, connect: () => Promise<CompanionConnection | null>, endOld = false): Promise<void> {
     const running = await connect()
     if (running !== null) {
       await this.#use(running, signal)
@@ -214,32 +250,80 @@ export class CompanionConnector implements ConnectorApi {
     const spec = await this.#prepare(signal)
     // 准备期间（可能要下载运行时），另一个 dsh 或者用户可能已经启动了它。
     const started = await this.#tryConnect(signal)
-    if (started !== null) await this.#use(started, signal)
-    else await this.#launch(signal, spec)
+    if (started !== null) {
+      await this.#use(started, signal)
+    } else if (endOld) {
+      await this.#replace(signal, spec, 'restart')
+    } else {
+      await this.#options.beforeSpawn?.(signal)
+      signal.throwIfAborted()
+      this.#spawnApp(spec)
+      await this.#meetApp(signal, false)
+    }
   }
 
-  /** 刚连上的小程序：直接用，或者先换成本插件带的新版本。 */
-  async #use(connection: CompanionConnection, signal: AbortSignal): Promise<void> {
-    if (!this.#needsUpdate(connection)) {
-      this.#adopt(connection)
-      return
-    }
+  /**
+   * 刚连上的小程序：直接用，或者换成本插件带的新版本。准备新版本可能要下载 120 MB，协议相同时旧的先照常用
+   * （优化事件、外观、心跳都要靠它）；协议不同的不能用，但同样登记租约、同样处理它的断开。
+   * replaced：这一轮已经换过一次，不再换，免得和另一个 dsh 来回换个没完。
+   */
+  async #use(connection: CompanionConnection, signal: AbortSignal, replaced = false): Promise<void> {
+    this.#hold(connection)
+    const update = !replaced && this.#needsUpdate(connection)
+    if (!update || connection.protocol === PROTOCOL_VERSION) this.#adopt(connection)
+    if (update) await this.#prepareAndReplace(signal, 'update')
+  }
+
+  /**
+   * 登记租约、听着它断开。认证之后马上做：准备更新时会清理旧的运行时，不能删掉它正在用的；
+   * 准备期间用户从菜单栏退出了它，也要照退出处理，不能再启动一个。
+   */
+  #hold(connection: CompanionConnection): void {
+    const { pid, electron } = connection.app
+    this.#leased = (async () => {
+      await this.#options.onProcess?.({ type: 'connected', pid, electron })
+    })()
+    background(this.#logger, 'companion lease', this.#leased)
+    background(this.#logger, 'companion close', connection.closed.then(({ bye }) => {
+      if (this.#connection === connection) this.#onClosed(pid, bye)
+    }))
+  }
+
+  /** 准备好新的启动命令，再把正在运行的换掉。 */
+  async #prepareAndReplace(signal: AbortSignal, reason: 'update' | 'restart'): Promise<void> {
     let spec: LaunchSpec
     try {
       spec = await this.#prepare(signal)
     } catch (error) {
       signal.throwIfAborted()
-      if (connection.protocol !== PROTOCOL_VERSION) throw error
-      // 新版本没准备好（例如运行时下载失败），旧的照样能用：先用着，下次连上时再更新。
-      this.#logger.warn('companion update postponed: %s', error instanceof Unrecoverable ? describe(error.info) : errorDetail(error))
-      this.#adopt(connection)
+      if (!this.#ready) throw error
+      // 没准备好（例如运行时下载失败），旧的照样能用：先用着，下次连上时再更新。
+      this.#logger.warn('companion %s postponed: %s', reason, error instanceof Unrecoverable ? describe(error.info) : errorDetail(error))
       return
     }
+    await this.#replace(signal, spec, reason)
+  }
+
+  /** 结束旧的，启动 spec。从这里开始就要做完：close() 会等它；只有 stop() 能让它停在旧的结束之后。 */
+  async #replace(signal: AbortSignal, spec: LaunchSpec, reason: 'update' | 'restart'): Promise<void> {
     this.#setState('restarting', undefined)
-    this.#dropConnection()
-    await this.#endApp(connection, 'update')
+    const connection = this.#dropConnection()
+    const swap = async (): Promise<void> => {
+      if (connection !== null) await this.#endApp(connection, reason)
+      else await this.#endLeftover()
+      if (!signal.aborted) await this.#options.beforeSpawn?.(signal)
+      // close() 时只有真的请走了一个才补上新的。本来就没有连着的，首次导入可能刚被打断，这时启动出来的会是空的草稿和设置。
+      if (signal.aborted && (!this.#closed || this.#stopping !== null || connection === null)) signal.throwIfAborted()
+      this.#spawnApp(spec)
+    }
+    this.#swapping = swap()
+    try {
+      await this.#swapping
+    } finally {
+      this.#swapping = null
+    }
     signal.throwIfAborted()
-    await this.#launch(signal, spec)
+    await this.#meetApp(signal, true)
   }
 
   #needsUpdate(connection: CompanionConnection): boolean {
@@ -254,9 +338,12 @@ export class CompanionConnector implements ConnectorApi {
   }
 
   async #prepare(signal: AbortSignal): Promise<LaunchSpec> {
-    this.#setState('waiting-runtime', undefined)
+    // 旧的还在用着时状态仍是 running，下载进度由运行时那一栏显示。
+    if (!this.#ready) this.#setState('waiting-runtime', undefined)
     let spec: LaunchSpec
     try {
+      // 租约落盘之后才能准备：装好新的运行时会接着清理没有租约的旧版本。
+      if (this.#connection !== null) await this.#leased
       spec = await this.#options.prepareLaunch(signal)
     } catch (error) {
       // 运行时没准备好（下载失败、平台不支持、删除后暂停）：重启解决不了，停在 failed，等用户在配置页处理。
@@ -266,22 +353,24 @@ export class CompanionConnector implements ConnectorApi {
     return spec
   }
 
-  async #launch(signal: AbortSignal, spec: LaunchSpec): Promise<void> {
-    await this.#options.beforeSpawn?.()
-    signal.throwIfAborted()
-    this.#setState('starting', undefined)
+  #spawnApp(spec: LaunchSpec): void {
+    if (!this.#closed) this.#setState('starting', undefined)
     let exit: CompanionExit | null = null
     const { pid } = (this.#options.spawn ?? spawnCompanion)(spec, (result) => {
       exit = result
     })
     this.#child = { pid, exit: () => exit }
     this.#logger.info('companion started (pid %s)', String(pid ?? 'none'))
+  }
+
+  /** 等刚启动的小程序连上。连上的也可能是另一个 dsh 同时启动的旧版本，所以照样要看要不要更新。 */
+  async #meetApp(signal: AbortSignal, replaced: boolean): Promise<void> {
     const connection = await this.#waitForApp(signal, this.#timings.startWaitMs, this.#timings.startPollMs, this.#child)
     if (connection === null) {
-      await this.#endChild()
+      await this.#endChild(signal)
       throw new PromptxError('promptx/companion/handshake-timeout')
     }
-    this.#adopt(connection)
+    await this.#use(connection, signal, replaced)
   }
 
   /** 隔一会儿试连一次，直到连上（或 waitMs 之后返回 null）。 */
@@ -349,20 +438,19 @@ export class CompanionConnector implements ConnectorApi {
     }
     const { peer, app } = connection
     this.#ready = true
+    this.#readyAt = performance.now()
     this.#setState('running', undefined)
     this.#logger.info('companion ready (pid %d, app %s-%s, electron %s)', app.pid, app.appVersion, app.build, app.electron)
     this.#startHeartbeat(connection)
-    this.#guard('process', () => this.#options.onProcess?.({ type: 'connected', pid: app.pid, electron: app.electron }))
     this.#guard('ready', () => this.#options.onReady?.(peer, app))
-    background(this.#logger, 'companion close', connection.closed.then(({ bye }) => {
-      if (this.#connection === connection) this.#onClosed(app.pid, bye)
-    }))
   }
 
   /** 放下当前连接（不关闭它）。之后它的断开、心跳都不再处理。 */
   #dropConnection(): CompanionConnection | null {
     const connection = this.#connection
-    if (connection !== null && this.#ready) background(this.#logger, 'companion exit watch', this.#watchExit(connection.app.pid))
+    if (connection !== null) background(this.#logger, 'companion exit watch', this.#watchExit(connection.app.pid))
+    // 稳定运行过一段时间：之前的失败不算「连续」。启动、等待的时间不算在内，否则每次都等满 20 秒的启动失败永远凑不够次数。
+    if (this.#ready && performance.now() - this.#readyAt >= this.#timings.restartWindowMs) this.#failures = 0
     clearInterval(this.#heartbeat)
     this.#connection = null
     this.#ready = false
@@ -376,7 +464,7 @@ export class CompanionConnector implements ConnectorApi {
       await delay(this.#timings.reconnectPollMs, undefined, { signal, ref: false }).catch(() => undefined)
       if (signal.aborted) return
     }
-    this.#guard('process', () => this.#options.onProcess?.({ type: 'exited', pid }))
+    await this.#options.onProcess?.({ type: 'exited', pid })
   }
 
   // ───────────────────────────── 断开与恢复 ─────────────────────────────
@@ -386,8 +474,8 @@ export class CompanionConnector implements ConnectorApi {
     this.#logger.info('companion disconnected (%s)', bye ?? 'without a reason')
     if (bye === null) {
       this.#setState('restarting', undefined)
-      this.#begin(async () => {
-        throw await this.#lossReason(pid)
+      this.#begin(async (signal) => {
+        throw await this.#lossReason(pid, signal)
       })
     } else if (bye === 'restart' || bye === 'update') {
       // 它自己（或者请它更新的那个 dsh）会启动新的，等一会儿还没有再由这里启动。
@@ -401,27 +489,25 @@ export class CompanionConnector implements ConnectorApi {
   }
 
   /** 没有说明就断开了：进程退出了，或者只是连接断了。 */
-  async #lossReason(pid: number): Promise<PromptxError> {
-    if (!(await this.#waitExit(pid, this.#timings.killWaitMs))) return new PromptxError('promptx/channel/closed')
+  async #lossReason(pid: number, signal: AbortSignal): Promise<PromptxError> {
+    if (!(await this.#waitExit(pid, this.#timings.killWaitMs, 0, signal))) return new PromptxError('promptx/channel/closed')
     const exit = this.#child?.pid === pid ? this.#child.exit() : null
     return exit === null ? new PromptxError('promptx/companion/exited') : exitError(exit)
   }
 
-  /** 计入重启预算：30 秒内第 3 次失败后停止重试（F-06）；否则按退避时间再试。 */
+  /** 计入重启预算：连续第 3 次失败后停止重试（F-06）；否则按退避时间再试。 */
   #recordFailure(info: ErrorInfo): void {
-    const { restartWindowMs, restartLimit, backoffMs } = this.#timings
-    const now = Date.now()
-    this.#failures = this.#failures.filter(at => now - at < restartWindowMs)
-    this.#failures.push(now)
+    const { restartLimit, backoffMs } = this.#timings
+    this.#failures += 1
     this.#logger.warn('companion lost: %s', describe(info))
-    if (this.#failures.length >= restartLimit) {
+    if (this.#failures >= restartLimit) {
       this.#exhausted = true
-      this.#logger.error('companion failed %d times within %d ms; automatic restart stopped', this.#failures.length, restartWindowMs)
+      this.#logger.error('companion failed %d times in a row; automatic restart stopped', this.#failures)
       this.#settle('failed', info)
       return
     }
     this.#setState('restarting', info)
-    const backoff = backoffMs[Math.min(this.#failures.length, backoffMs.length) - 1] ?? 0
+    const backoff = backoffMs[Math.min(this.#failures, backoffMs.length) - 1] ?? 0
     this.#begin(async (signal) => {
       await delay(backoff, undefined, { signal, ref: false })
       await this.#establish(signal, () => this.#tryConnect(signal))
@@ -440,7 +526,7 @@ export class CompanionConnector implements ConnectorApi {
         if (endpoint === undefined || endpoint === ignored) continue
         const connection = await this.#tryConnect(signal)
         if (connection === null) continue
-        this.#failures = []
+        this.#failures = 0
         this.#exhausted = false
         await this.#use(connection, signal)
         return
@@ -482,8 +568,8 @@ export class CompanionConnector implements ConnectorApi {
     this.#dropConnection()
     connection.close()
     this.#setState('restarting', undefined)
-    this.#begin(async () => {
-      await this.#terminate(connection.app.pid)
+    this.#begin(async (signal) => {
+      await this.#terminate(connection.app.pid, signal)
       throw new PromptxError('promptx/companion/heartbeat-lost', `${misses} heartbeats missed`)
     })
   }
@@ -492,70 +578,94 @@ export class CompanionConnector implements ConnectorApi {
 
   async #shutdown(reason: ShutdownReason): Promise<void> {
     this.#round.abort()
-    const connection = this.#dropConnection()
-    if (connection !== null) {
-      await this.#endApp(connection, reason)
-    } else {
-      await this.#endChild()
-      if (reason === 'restart') await this.#endUnreachable()
+    // 正在换：等旧的结束。换的那一轮已经作废，不会再启动新的。
+    await this.#swapping?.catch(() => undefined)
+    if (this.#connection === null) {
+      // 没连着不等于没在运行（用户刚打开、协议不匹配）：能连上就好好请它退出。
+      await this.#tryConnect(this.#disposal.signal).catch(() => undefined)
     }
-    this.#failures = []
+    const connection = this.#dropConnection()
+    if (connection !== null) await this.#endApp(connection, reason)
+    else await this.#endLeftover()
+    this.#failures = 0
     this.#exhausted = false
     this.#settle('stopped', undefined)
+    // 没能结束它（Windows 上没法核对进程，或者结束不掉）：运行时还在用，不能删。
+    if (reason === 'runtime-delete' && (await this.#leftoverPid()) !== null) {
+      throw new PromptxError('promptx/runtime/in-use', 'the companion is still running')
+    }
   }
 
-  /** 请小程序退出：它先写草稿再回复，回复之后自己退出；不回复或者不退出才结束它。 */
+  /**
+   * 请小程序退出：它先写草稿再回复，回复之后自己退出；不回复或者不退出才结束它。
+   * 开始时连接已经断了的话只等一等，不发信号：没有连接就不能确定这个进程号还是它的。
+   */
   async #endApp(connection: CompanionConnection, reason: ShutdownReason): Promise<void> {
-    try {
-      await connection.peer.request('shutdown', { reason }, { timeoutMs: this.#timings.shutdownGraceMs })
-    } catch (error) {
-      this.#logger.debug('companion did not answer shutdown: %s', errorDetail(error))
+    const { peer, app: { pid } } = connection
+    const gone = peer.closed
+    if (!gone) {
+      const asked = peer.request('shutdown', { reason }, { timeoutMs: this.#timings.shutdownGraceMs }).then(() => undefined, (error: unknown) => {
+        this.#logger.debug('companion did not answer shutdown: %s', errorDetail(error))
+      })
+      // dsh 要退出时不再等回复，直接看进程退没退。
+      await Promise.race([asked, this.#closing])
     }
-    if (!(await this.#waitExit(connection.app.pid, this.#timings.exitWaitMs))) await this.#terminate(connection.app.pid)
+    if (!(await this.#waitExit(pid, this.#timings.exitWaitMs, CLOSE_EXIT_WAIT_MS)) && !gone) await this.#terminate(pid)
     connection.close()
   }
 
+  /** 没有连接时：结束本进程启动的那个，以及发现文件里那个连不上的。 */
+  async #endLeftover(): Promise<void> {
+    await this.#endChild()
+    // Windows 上没有轻便的办法读别的进程的参数，不处理。
+    if (process.platform === 'win32') return
+    const pid = await this.#leftoverPid()
+    if (pid !== null) await this.#terminate(pid)
+  }
+
   /** 本进程启动的小程序还没连上（或者连接断了）、进程还在：结束它。 */
-  async #endChild(): Promise<void> {
+  async #endChild(signal?: AbortSignal): Promise<void> {
     const child = this.#child
-    if (child?.pid !== undefined && child.exit() === null) await this.#terminate(child.pid)
+    if (child?.pid !== undefined && child.exit() === null) await this.#terminate(child.pid, signal)
   }
 
   /**
    * 连不上、但发现文件里的进程还活着（例如卡死了）。它没有通过认证，进程号可能已经被无关的进程复用，
-   * 所以先核对它的参数里有本数据目录，对得上才结束。Windows 上没有轻便的办法读别的进程的参数，不处理。
+   * 所以先核对它的参数里有本数据目录，对不上返回 null。Windows 上没法核对，当作是它。
    */
-  async #endUnreachable(): Promise<void> {
+  async #leftoverPid(): Promise<number | null> {
     const pid = readDiscovery(this.#options.root)?.pid
-    if (process.platform === 'win32' || pid === undefined || !pidAlive(pid)) return
+    if (pid === undefined || !pidAlive(pid)) return null
+    if (process.platform === 'win32') return pid
     const line = await (this.#options.commandLine ?? readCommandLine)(pid)
     // ps 把参数用空格连成一行，路径里也可能有空格：后面必须紧跟下一个开关（launch.ts 保证有），免得 `/a` 对上 `/a b`。
     if (line === null || !line.includes(` ${COMPANION_MARKER_ARG}=${this.#options.root} -`)) {
       this.#logger.warn('pid %d in the discovery file is not this companion; leaving it alone', pid)
-      return
+      return null
     }
-    await this.#terminate(pid)
+    return pid
   }
 
-  /** SIGTERM → 等 1 秒 → SIGKILL → 再等 1 秒。Windows 上两个信号都是 TerminateProcess。 */
-  async #terminate(pid: number): Promise<void> {
-    for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
+  /** SIGTERM → 等 1 秒 → SIGKILL → 再等 1 秒。Windows 上两个信号都是 TerminateProcess。signal 中止时停在半途（抛错）。 */
+  async #terminate(pid: number, signal?: AbortSignal): Promise<void> {
+    for (const name of ['SIGTERM', 'SIGKILL'] as const) {
       try {
-        process.kill(pid, signal)
+        process.kill(pid, name)
       } catch (error) {
         // 进程已经不在，或者平台不支持这个信号。
-        this.#logger.debug('companion kill(%s) failed: %s', signal, errorDetail(error))
+        this.#logger.debug('companion kill(%s) failed: %s', name, errorDetail(error))
       }
-      if (await this.#waitExit(pid, this.#timings.killWaitMs)) return
+      if (await this.#waitExit(pid, this.#timings.killWaitMs, CLOSE_KILL_WAIT_MS, signal)) return
     }
     this.#logger.warn('companion pid %d did not exit after SIGKILL', pid)
   }
 
-  async #waitExit(pid: number, ms: number): Promise<boolean> {
-    const deadline = performance.now() + ms
+  /** 等进程退出，最多 ms；close() 之后最多再等 closeMs（已经在等的也一样）。 */
+  async #waitExit(pid: number, ms: number, closeMs: number, signal?: AbortSignal): Promise<boolean> {
+    const start = performance.now()
     while (pidAlive(pid)) {
-      if (performance.now() >= deadline) return false
-      await delay(EXIT_POLL_MS)
+      if (performance.now() >= Math.min(start + ms, Math.max(start, this.#closedAt) + closeMs)) return false
+      await delay(EXIT_POLL_MS, undefined, { signal })
     }
     return true
   }

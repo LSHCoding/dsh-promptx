@@ -81,6 +81,11 @@ export async function writeLauncherEntry(input: LauncherEntryInput): Promise<'wr
   return written ? 'written' : 'unchanged'
 }
 
+/** 启动入口现在的脚本，没有时为空串。清理旧版本时据此保留它指着的运行时和安装副本。读不出来时抛错：不知道就不能删。 */
+export async function readLauncherScript(root: string, home?: string): Promise<string> {
+  return (await readText(launcherScriptPath(root, home))) ?? ''
+}
+
 /** exec 成 Electron，不多留一层 shell；参数的写法和 Host 启动时一样（companion/launch.ts）。 */
 export function launcherScript(input: LauncherEntryInput): string {
   const argv = [input.executable, input.appDir, `${COMPANION_MARKER_ARG}=${input.root}`, `${COMPANION_MODE_ARG}=normal`]

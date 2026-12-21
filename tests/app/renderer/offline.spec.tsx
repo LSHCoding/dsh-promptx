@@ -211,7 +211,7 @@ describe('dsh 换了之后的会话', () => {
     expect(controller.optimize.state.session?.id).toBe('s9')
   })
 
-  it('会话栏：说明一行，追加输入框和发送、重试停用，复制和应用还能用', async () => {
+  it('会话栏：说明一行，追加输入框只读（已写的还能选中复制），发送、重试停用，复制和应用还能用', async () => {
     const { bridge, controller } = await withSession()
     bridge.handle('optimize.state', () => ok({ session: null }))
     controller.optimize.setFollowup('还没发的追加要求')
@@ -219,7 +219,8 @@ describe('dsh 换了之后的会话', () => {
     await act(async () => { await changeDsh(bridge, null) })
     expect(screen.getByText('dsh 已退出或重启，这段对话不能继续。内容仍可复制和应用。')).toBeTruthy()
     const input = screen.getByRole<HTMLTextAreaElement>('textbox')
-    expect(input.disabled).toBe(true)
+    expect(input.disabled).toBe(false)
+    expect(input.readOnly).toBe(true)
     expect(input.value).toBe('还没发的追加要求')
     expect(screen.getByRole<HTMLButtonElement>('button', { name: '发送' }).disabled).toBe(true)
     expect(screen.getByRole<HTMLButtonElement>('button', { name: '重试' }).disabled).toBe(true)

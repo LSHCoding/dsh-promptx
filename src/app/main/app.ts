@@ -416,6 +416,7 @@ export class CompanionApp {
     this.#finalized = true
     this.#quitting = true
     this.#logger.error('main.crash', { code })
+    this.#entryEditor?.flushForSyncExit()
     this.#backend.flushDraftsSync()
     this.#cleanup()
     // 不等它：发现文件和口令在返回之前就已经删掉。锁文件留给下一个小程序按「进程不在了」接管。
@@ -1176,6 +1177,7 @@ export class CompanionApp {
     this.#finalized = true
     this.#quitting = true
     // 上面的等待可能超时了，草稿还有没写完的：先同步写掉，再做别的（发信号的一方随时可能 SIGKILL）。
+    this.#entryEditor?.flushForSyncExit()
     this.#backend.flushDraftsSync()
     this.#cleanup()
     try {

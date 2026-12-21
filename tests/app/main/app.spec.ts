@@ -518,6 +518,18 @@ describe('dsh coming and going (V0.1.10 design-spec 4.6)', () => {
 })
 
 describe('library folder changes', () => {
+  it('keeps a broken settings.json when dsh connects, until the user changes a setting (D1)', async () => {
+    const root = join(tempDir(), 'dsh', 'promptx')
+    mkdirSync(root, { recursive: true })
+    writeFileSync(settingsPath(root), '{ "version": 1, "config": { "libraryDir": "/mine" ')
+    const { host, app } = await boot()
+    host.state({ theme: 'dark' })
+    await until(() => app.config?.resolvedTheme === 'dark', 2000, 'dsh state in use')
+    expect(readFileSync(settingsPath(root), 'utf8')).toContain('"/mine" ')
+    await expect(host.peer.request('settings.update', { patch: { convertYen: false } })).resolves.toEqual({ ok: true })
+    expect(readFileSync(`${settingsPath(root)}.bad`, 'utf8')).toContain('"/mine" ')
+  })
+
   it('drops the index and tells the window before the new configuration arrives', async () => {
     const { host, renderer, root } = await boot()
     writeEntry(root)
@@ -1167,7 +1179,8 @@ describe('writing the draft before exit (S07, V0.1.10 design-spec 4.7)', () => {
     await expect(platform.exited).resolves.toBe(0)
     expect(renderer.saves).toContain('必须保留的主草稿')
     expect(storedDraft(root)?.text).toBe('必须保留的主草稿')
-    expect(readdirSync(join(root, 'drafts')).sort()).toEqual(['entry.json', 'main.json'])
+    // 退出前又试写了一次条目，它的临时文件写不进去之后自己删掉。
+    await until(() => readdirSync(join(root, 'drafts')).length === 2, 2000, 'temporary file removed')
   })
 
   it('writes the unsaved entry of the entry editor before exit', async () => {
@@ -1236,6 +1249,43 @@ describe('writing the draft before exit (S07, V0.1.10 design-spec 4.7)', () => {
     await until(() => host.bye !== undefined, 2000, 'disconnect')
     expect(host.bye).toBeNull()
     await Promise.all(saves)
+  })
+
+  it.each([
+    ['crash', 1, (h: Harness) => { h.app.crash(1) }],
+    ['a fatal main page', 3, (h: Harness) => { h.app.shutdown('renderer-crashed', 3, null, null).catch(() => {}) }],
+    ['a quit while the entry page does not answer', 0, (h: Harness) => { h.platform.clickTray('quit') }],
+  ] as const)('writes entry text already received from the entry editor on %s (D3)', async (_label, code, exit) => {
+    const harness = await boot({ timings: { flushMs: 100 } })
+    const { platform, renderer, root } = harness
+    // 没有 dsh：退出时不用等它收完 bye，更没有机会等到那次写入。
+    harness.host.close()
+    await sleep(20)
+    writeEntry(root)
+    await renderer.invoke(IPC_CHANNELS.entryEditorOpen, 'a.md')
+    const child = platform.windows[1]
+    if (child === undefined) throw new Error('missing child')
+    const opened = await platform.ipc.invoke(child.sender, IPC_CHANNELS.entryEditorGetState) as { ok: true; value: { generation: number } }
+    const type = (text: string) => {
+      platform.ipc.send(child.sender, IPC_CHANNELS.entryEditorUpdate, text, { anchor: 0, head: 0 }, opened.value.generation)
+    }
+    let atExit: string | undefined
+    const realExit = platform.exit.bind(platform)
+    platform.exit = (value) => {
+      atExit = storedDraft(root, 'entry')?.text
+      realExit(value)
+    }
+    // 第一次的保存还在写时又打了字：不能等它，也不能只写它。
+    platform.clickTray('toggle')
+    expect(platform.window.visible).toBe(true)
+    type(`旧的 ${'x'.repeat(200_000)}`)
+    platform.clickTray('toggle')
+    type('退出前最后打的字')
+    exit(harness)
+    await expect(platform.exited).resolves.toBe(code)
+    expect(atExit).toBe('退出前最后打的字')
+    await sleep(50)
+    expect(storedDraft(root, 'entry')?.text).toBe('退出前最后打的字')
   })
 
   it('finishes a library save that is under way before exiting', async () => {

@@ -15,7 +15,7 @@ import * as PromptX from '../../src/index.ts'
 import { executableSegments } from '../../src/companion/runtime.ts'
 import { ELECTRON_VERSION } from '../../src/companion/electron-release.ts'
 import type { ByeReason } from '../../src/shared/protocol.ts'
-import type { DraftRecord, ErrorInfo, PanelStatus } from '../../src/shared/types.ts'
+import type { ErrorInfo, PanelStatus } from '../../src/shared/types.ts'
 import { shortTempParent } from '../companion/helpers.ts'
 import type { Script } from '../fixtures/host-companion.ts'
 
@@ -182,14 +182,6 @@ export async function waitFor(condition: () => Promise<boolean>, label: string, 
 
 export async function sleep(ms: number): Promise<void> {
   await new Promise(resolve => setTimeout(resolve, ms))
-}
-
-export async function storedDraft(root: string): Promise<string | null> {
-  try {
-    return (JSON.parse(await readFile(join(root, 'drafts', 'main.json'), 'utf8')) as DraftRecord).text
-  } catch {
-    return null
-  }
 }
 
 /** 等到事件里出现以 suffix 结尾的一行，返回它（不含进程号）。 */

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { installApp, removeOldCopies } from '../../src/companion/install.ts'
+import { readLauncherScript, writeLauncherEntry } from '../../src/local/launcher-entry.ts'
 import { failOnProcessProblems } from './process-traps.ts'
 
 failOnProcessProblems()
@@ -11,6 +12,8 @@ failOnProcessProblems()
 let dir = ''
 let appRoot = ''
 const LOGGER = { debug: () => {}, warn: () => {} }
+const NO_LAUNCHER = () => Promise.resolve('')
+const LONG_AGO = new Date(Date.now() - 60 * 60_000)
 
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), 'promptx-install-'))
@@ -56,6 +59,17 @@ describe('installApp', () => {
     expect((await installApp(await source('0.1.10', 'cccccccccccc'), appRoot)).newest).toBe(true)
   })
 
+  it('installs again over a copy that lost some files, and only then (P9)', async () => {
+    const app = await source('0.1.10', 'aaaaaaaaaaaa')
+    const { dir: copy } = await installApp(app, appRoot)
+    for (const file of ['main.cjs', 'build.json']) {
+      await rm(join(copy, file))
+      expect((await installApp(app, appRoot)).dir).toBe(copy)
+      expect((await readdir(copy)).sort()).toEqual(['build.json', 'main.cjs', 'renderer'])
+      expect(await readdir(appRoot)).toEqual(['0.1.10-aaaaaaaaaaaa'])
+    }
+  })
+
   it('fails and leaves nothing behind when the plugin package is incomplete', async () => {
     const app = await source('0.1.10', 'aaaaaaaaaaaa')
     await rm(join(app, 'build.json'))
@@ -69,21 +83,48 @@ describe('installApp', () => {
 describe('removeOldCopies', () => {
   it('keeps its own copy, the running one and the highest version', async () => {
     const names = ['0.1.8-aaaaaaaaaaaa', '0.1.9-aaaaaaaaaaaa', '0.1.10-aaaaaaaaaaaa', '0.1.10-bbbbbbbbbbbb', '0.2.0-aaaaaaaaaaaa', 'staging-new', 'staging-old', 'other']
-    for (const name of names) await mkdir(join(appRoot, name), { recursive: true })
-    const old = new Date(Date.now() - 60 * 60_000)
-    await utimes(join(appRoot, 'staging-old'), old, old)
+    for (const name of names) {
+      await mkdir(join(appRoot, name), { recursive: true })
+      if (name !== 'staging-new') await utimes(join(appRoot, name), LONG_AGO, LONG_AGO)
+    }
     // 小程序报告的路径可能是另一种写法，只看目录名。
-    await removeOldCopies(appRoot, [join(appRoot, '0.1.10-aaaaaaaaaaaa'), '/private/elsewhere/0.1.9-aaaaaaaaaaaa'], LOGGER)
+    await removeOldCopies(appRoot, { keep: [join(appRoot, '0.1.10-aaaaaaaaaaaa'), '/private/elsewhere/0.1.9-aaaaaaaaaaaa'], launcherScript: NO_LAUNCHER }, LOGGER)
     expect((await readdir(appRoot)).sort()).toEqual(['0.1.10-aaaaaaaaaaaa', '0.1.9-aaaaaaaaaaaa', '0.2.0-aaaaaaaaaaaa', 'other', 'staging-new'])
     // 自己就是最高的版本：同版本的旧构建不留。
     await mkdir(join(appRoot, '0.2.0-bbbbbbbbbbbb'))
-    await removeOldCopies(appRoot, [join(appRoot, '0.2.0-bbbbbbbbbbbb')], LOGGER)
+    await removeOldCopies(appRoot, { keep: [join(appRoot, '0.2.0-bbbbbbbbbbbb')], launcherScript: NO_LAUNCHER }, LOGGER)
     expect((await readdir(appRoot)).filter(name => name.startsWith('0.')).sort()).toEqual(['0.2.0-bbbbbbbbbbbb'])
+  })
+
+  it('keeps a copy another dsh has just installed or is using again, and the one the launcher starts (P10)', async () => {
+    const [a, b, c] = [await source('0.1.10', 'aaaaaaaaaaaa'), await source('0.1.10', 'bbbbbbbbbbbb'), await source('0.1.10', 'cccccccccccc')]
+    const running = (await installApp(a, appRoot)).dir
+    const launched = (await installApp(b, appRoot)).dir
+    const reused = (await installApp(c, appRoot)).dir
+    for (const copy of [running, launched, reused]) await utimes(copy, LONG_AGO, LONG_AGO)
+    const root = join(dir, 'root')
+    await writeLauncherEntry({ root, executable: '/runtime/Electron', appDir: launched, version: '0.1.10' })
+    await installApp(c, appRoot)
+    const clean = () => removeOldCopies(appRoot, { keep: [running], launcherScript: () => readLauncherScript(root) }, LOGGER)
+    await clean()
+    expect(await readdir(appRoot)).toHaveLength(3)
+    // 过了一阵也没人用：删掉，不留临时目录。启动入口指着的一直留着。
+    await utimes(reused, LONG_AGO, LONG_AGO)
+    await clean()
+    expect((await readdir(appRoot)).sort()).toEqual(['0.1.10-aaaaaaaaaaaa', '0.1.10-bbbbbbbbbbbb'])
+  })
+
+  it('removes nothing when it cannot tell what the launcher starts', async () => {
+    await mkdir(join(appRoot, '0.1.8-aaaaaaaaaaaa'), { recursive: true })
+    await mkdir(join(appRoot, '0.1.9-aaaaaaaaaaaa'))
+    await utimes(join(appRoot, '0.1.8-aaaaaaaaaaaa'), LONG_AGO, LONG_AGO)
+    await removeOldCopies(appRoot, { keep: [], launcherScript: () => Promise.reject(new Error('EACCES')) }, LOGGER)
+    expect(await readdir(appRoot)).toHaveLength(2)
   })
 
   it('only logs when it cannot clean up', async () => {
     const warnings: unknown[] = []
-    await removeOldCopies(join(dir, 'missing'), [], { ...LOGGER, warn: (...args: unknown[]) => warnings.push(args) })
+    await removeOldCopies(join(dir, 'missing'), { keep: [], launcherScript: NO_LAUNCHER }, { ...LOGGER, warn: (...args: unknown[]) => warnings.push(args) })
     expect(warnings).toHaveLength(1)
   })
 })

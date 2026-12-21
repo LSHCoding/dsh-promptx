@@ -19,7 +19,7 @@ import { type ConfigRefs, readConfig, RUNTIME_SOURCES } from './config.ts'
 import { attachAgentHandlers } from './host-handlers.ts'
 import { suggestPromptMetadata } from './library/suggest-metadata.ts'
 import { readAppBuild } from './local/app-build.ts'
-import { writeLauncherEntry } from './local/launcher-entry.ts'
+import { readLauncherScript, writeLauncherEntry } from './local/launcher-entry.ts'
 import { errorDetail } from './local/process-utils.ts'
 import { OptimizeService } from './optimize/service.ts'
 import { profileHash, promptxPaths, resolveDshHome } from './paths.ts'
@@ -148,7 +148,9 @@ export function startPromptxHost(ctx: Context, config: ConfigRefs): void {
 
   // ─────────── 服务 ───────────
 
-  const runtime = new RuntimeManager({ root: paths.runtime, getSource: () => config.runtimeSource.get(), profile, logger })
+  /** 清理旧的运行时和安装副本时不能动启动入口指着的那份：dsh 没开时用户和开机自启靠它启动。 */
+  const launcherScript = () => readLauncherScript(paths.root)
+  const runtime = new RuntimeManager({ root: paths.runtime, getSource: () => config.runtimeSource.get(), profile, launcherScript, logger })
   const store = new StatusStore({
     ...panelSettings(),
     defaultShortcut: DEFAULT_SHORTCUT,
@@ -264,11 +266,12 @@ export function startPromptxHost(ctx: Context, config: ConfigRefs): void {
       }
       return buildLaunchSpec({ executable, appDir: app.dir, root: paths.root, mode, env: process.env, platform: process.platform })
     },
-    beforeSpawn: () => importLegacyData({
+    beforeSpawn: signal => importLegacyData({
       root: paths.root,
       facility: ctx.storageDomain,
       profileHash: profile.hash,
       settings: () => ({ config: legacyConfig(), dsh: hostState() }),
+      signal,
       logger,
     }),
     attach: (channel) => {
@@ -292,9 +295,12 @@ export function startPromptxHost(ctx: Context, config: ConfigRefs): void {
       })
     },
     onReady: (_channel, app) => {
+      companionPid = app.pid
+      store.patch({ companionPid })
       useSettings(app.settings)
       pushHostState()
-      background(logger, 'remove old companion copies', removeOldCopies(paths.app, installedDir === null ? [app.appDir] : [app.appDir, installedDir], logger))
+      const keep = installedDir === null ? [app.appDir] : [app.appDir, installedDir]
+      background(logger, 'remove old companion copies', removeOldCopies(paths.app, { keep, launcherScript }, logger))
     },
     onStateChange: (state, error) => {
       // 新进程会重新上报；旧进程的界面状态不再有意义。
@@ -302,15 +308,11 @@ export function startPromptxHost(ctx: Context, config: ConfigRefs): void {
       store.patch({ companion: companionView(state, error, connector.restartsExhausted()) })
     },
     onProcess: (event) => {
-      if (event.type === 'connected') {
-        companionPid = event.pid
-        background(logger, 'acquire runtime lease', runtime.acquireLease(event.electron, event.pid))
-      } else {
-        // 旧进程退出的消息可能晚于新进程连上。
-        if (companionPid === event.pid) companionPid = undefined
-        background(logger, 'release runtime lease', runtime.releaseLease(event.pid))
-      }
+      if (event.type === 'connected') return runtime.acquireLease(event.electron, event.pid)
+      // 旧进程退出的消息可能晚于新进程连上。
+      if (companionPid === event.pid) companionPid = undefined
       store.patch({ companionPid })
+      return runtime.releaseLease(event.pid)
     },
     logger,
   })
@@ -362,6 +364,7 @@ export function startPromptxHost(ctx: Context, config: ConfigRefs): void {
           if (connector.state() !== 'running') await connector.restart()
         },
         remove: async () => {
+          // 停不下来时抛错，不往下删：它还在用运行时。
           await connector.stop('runtime-delete')
           const result = await runtime.remove()
           store.patch({ runtime: runtime.status() })

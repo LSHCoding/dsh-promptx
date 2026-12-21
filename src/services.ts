@@ -151,6 +151,8 @@ export interface RuntimeManagerOptions {
   getSource: () => RuntimeSource
   /** 本 profile 的名字和哈希：运行时目录在所有 profile 间共享，用租约记下谁在用哪个版本。 */
   profile: { name: string; hash: string }
+  /** 启动入口的脚本内容（没有时为空串）：清理时保留它指着的版本。 */
+  launcherScript?: () => Promise<string>
   platform?: string
   arch?: string
   /** 测试时替换下载地址；默认是镜像和 GitHub Releases。 */
@@ -224,10 +226,13 @@ export interface ConnectorOptions {
   readBuild: () => AppBuild
   /** 启动或更新之前调用：确保运行时可用、安装副本、写启动入口，给出启动命令（运行时没准备好时会等待）。stop() 时 signal 被中止。 */
   prepareLaunch: (signal: AbortSignal) => Promise<LaunchSpec>
-  /** 每次启动进程之前调用，这时已经确认没有小程序在运行（首次导入旧数据）。 */
-  beforeSpawn?: () => Promise<void>
-  /** 认证通过后和小程序进程退出后调用，用于登记、释放运行时租约。close() 之后不再报告退出：小程序还在用运行时。 */
-  onProcess?: (event: { type: 'connected'; pid: number; electron: string } | { type: 'exited'; pid: number }) => void
+  /** 每次启动进程之前调用，这时已经确认没有小程序在运行（首次导入旧数据）。stop()、close() 时 signal 被中止，应当尽快返回。 */
+  beforeSpawn?: (signal: AbortSignal) => Promise<void>
+  /**
+   * 认证通过后（包括协议不同、不会使用的小程序）和小程序进程退出后调用，用于登记、释放运行时租约。
+   * connected 返回的 Promise 完成之后才会调用 prepareLaunch。close() 之后不再报告退出：小程序还在用运行时。
+   */
+  onProcess?: (event: { type: 'connected'; pid: number; electron: string } | { type: 'exited'; pid: number }) => Promise<void> | void
   /** 每次建立新连接时调用，用来注册请求和通知的处理函数（每个新 peer 都要注册一遍）。这时还不能发请求和通知。 */
   attach: (peer: HostPeer) => void
   /** 连上并决定使用这个小程序之后调用（state 已经是 running）。 */
@@ -245,6 +250,7 @@ export interface ConnectorOptions {
     heartbeatMs?: number
     heartbeatTimeoutMs?: number
     heartbeatMissLimit?: number
+    /** 小程序连着超过这么久，之前的失败就不算「连续」。 */
     restartWindowMs?: number
     restartLimit?: number
     backoffMs?: number[]
@@ -268,10 +274,16 @@ export interface ConnectorApi {
   /** 当前连着的小程序进程号；没有时为 undefined。 */
   pid(): number | undefined
   start(): void
-  /** 请小程序退出并等它结束。之后不会自动启动，start() 可以再启动；用户自己打开了小程序时照样连上。 */
+  /**
+   * 请小程序退出并等它结束，没连着时按发现文件找它。之后不会自动启动，start() 可以再启动；用户自己打开了小程序时照样连上。
+   * runtime-delete 时没能结束它就抛 promptx/runtime/in-use。
+   */
   stop(reason: ShutdownReason): Promise<void>
-  /** 断开并停止所有后台任务，之后的 start()、restart() 都不起作用（插件停用、dsh 退出）。不结束小程序。 */
+  /**
+   * 断开并停止所有后台任务，之后的 start()、restart() 都不起作用（插件停用、dsh 退出）。不结束小程序；
+   * 正在换成新的时先把新的启动起来再返回，不超过 4 秒。
+   */
   close(reason: string): Promise<void>
-  /** 手动重启：重置失败计数。等待停止期间又有人调用 stop() 或 close() 时不再启动。 */
+  /** 手动重启：重置失败计数，新的启动命令准备好之后才结束旧的。马上返回；之后又有人调用 stop() 时以后来的为准。 */
   restart(): Promise<void>
 }

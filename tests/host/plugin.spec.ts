@@ -8,14 +8,16 @@ import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { CompanionConnector } from '../../src/companion/connector.ts'
 import { pidAlive } from '../../src/local/process-utils.ts'
 import { profileHash } from '../../src/paths.ts'
 import type { LlmChunk, LlmLike } from '../../src/services.ts'
 import { readSettings, serializeSettings } from '../../src/settings/store.ts'
+import { PromptxError } from '../../src/shared/errors.ts'
 import type { AppConfig } from '../../src/shared/types.ts'
 import { failOnProcessProblems } from '../companion/process-traps.ts'
 import { DEFAULT_APP_CONFIG } from '../fixtures/app-config.ts'
-import { cleanupHarnesses, eventEnding, leases, setup, sleep, storedDraft, tempDir, waitFor, type Harness } from './harness.ts'
+import { cleanupHarnesses, eventEnding, leases, setup, sleep, tempDir, waitFor, type Harness } from './harness.ts'
 
 failOnProcessProblems()
 
@@ -123,7 +125,7 @@ describe.skipIf(process.platform === 'win32')('PromptX Host wiring', () => {
     await eventEnding(h, ' dsh none')
   })
 
-  it('does not relaunch the companion when the plugin unloads during a restart (H2)', async () => {
+  it('finishes the restart when the plugin unloads in the middle of it, so PromptX does not disappear (P6)', async () => {
     const h = await setup()
     const fiber = h.start()
     await running(h)
@@ -131,9 +133,12 @@ describe.skipIf(process.platform === 'win32')('PromptX Host wiring', () => {
     await eventEnding(h, ' shutdown restart')
     await fiber.dispose()
     await restarting
-    await sleep(1_500)
-    expect(await h.starts()).toHaveLength(1)
-    expect(await storedDraft(h.root)).toBe('flushed on shutdown')
+    await waitFor(async () => (await h.starts()).length === 2, 'the new one')
+    expect(await eventEnding(h, ' load ok "flushed on shutdown"')).toBeTruthy()
+    await sleep(500)
+    const pids = await h.starts()
+    expect(pids).toHaveLength(2)
+    expect(pids.map(pid => pidAlive(pid))).toEqual([false, true])
   })
 
   it('leaves the companion alone when a restart request arrives after the plugin unloaded', async () => {
@@ -198,6 +203,18 @@ describe.skipIf(process.platform === 'win32')('PromptX Host wiring', () => {
     const [pid] = await h.starts()
     expect(pidAlive(pid!)).toBe(false)
     expect((await h.status()).runtime.state).toBe('missing')
+    await fiber.dispose()
+  })
+
+  it('refuses to delete the runtime while a companion it cannot stop is running (P3)', async () => {
+    const h = await setup()
+    const fiber = h.start()
+    await running(h)
+    const stop = vi.spyOn(CompanionConnector.prototype, 'stop').mockRejectedValueOnce(new PromptxError('promptx/runtime/in-use'))
+    const response = await h.post('/api/dsh-promptx/runtime', { action: 'delete' })
+    stop.mockRestore()
+    expect(response).toMatchObject({ status: 409, body: { error: { code: 'promptx/runtime/in-use' } } })
+    expect((await h.status()).runtime.state).toBe('ready')
     await fiber.dispose()
   })
 

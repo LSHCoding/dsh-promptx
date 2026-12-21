@@ -955,6 +955,20 @@ describe('RuntimeManager leases, cleanup and removal', () => {
     expect(await readdir(join(root, 'leases'))).toEqual(['bbbb2222.json'])
   })
 
+  it('keeps the version the launcher starts, and cleans nothing when it cannot tell (P3)', async () => {
+    for (const [launcherScript, left] of [
+      [() => Promise.resolve('exec /x/runtime/0.9.0-linux-x64/electron /x/app'), ['0.9.0-linux-x64', INSTALL]],
+      [() => Promise.reject(new Error('EACCES')), ['0.8.0-linux-x64', '0.9.0-linux-x64', INSTALL]],
+    ] as const) {
+      const root = await newRoot()
+      await fakeInstall(root, '0.9.0-linux-x64')
+      await fakeInstall(root, '0.8.0-linux-x64')
+      const manager = createManager(root, await startServer({ mirror: serve() }), { launcherScript })
+      await manager.ensure()
+      expect((await readdir(root)).filter(name => /^\d/.test(name)).sort()).toEqual([...left].sort())
+    }
+  })
+
   it('does not clean up when the runtime was already installed', async () => {
     const root = await newRoot()
     await fakeInstall(root, INSTALL)

@@ -431,7 +431,7 @@ function StatusField({ t, status, actions }: { t: PromptxTranslate; status: Pane
       </p>
       {companion.state === 'failed'
         ? (
-          // 30 秒内连续失败 3 次后小程序进程已经不在，菜单栏图标也没了，原因和「重启小窗」只能在这里看到（design-spec 5.2、第 13 节）。
+          // 连续失败 3 次后小程序进程已经不在，菜单栏图标也没了，原因和「重启小窗」只能在这里看到（design-spec 5.2、第 13 节）。
           <div className="promptx-panel" role="alert">
             <p className="promptx-error">
               {t('companionFailedReason', { reason: companion.error === undefined ? t('errInternal') : errorText(t, companion.error) })}

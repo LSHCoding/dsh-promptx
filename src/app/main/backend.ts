@@ -124,7 +124,7 @@ export class Backend {
   /** 读入设置文件。草稿和库在用到时才读。 */
   load(): void {
     const state = this.#store.load()
-    if (state === 'broken') this.#logger.warn('settings.unreadable')
+    if (state === 'broken' || state === 'unreadable') this.#logger.warn('settings.unreadable', { state })
   }
 
   get settings(): CompanionSettings {

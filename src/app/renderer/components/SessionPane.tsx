@@ -343,7 +343,8 @@ function ChatInput(): ReactElement {
           className="px-followup-input"
           rows={2}
           value={followup}
-          disabled={detached}
+          // 断开后不能发，但已经写的要还能选中、复制，所以只读而不是停用。
+          readOnly={detached}
           placeholder={placeholder}
           aria-label={placeholder}
           spellCheck={false}

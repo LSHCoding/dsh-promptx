@@ -18,6 +18,7 @@
 // 会先补上，不会被误判。持有者刷新时发现记录已经不是自己（被接管了），由调用方让出。
 
 import { createHash } from 'node:crypto'
+import { readFileSync, rmSync } from 'node:fs'
 import { lstat, mkdir, open, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
@@ -60,7 +61,7 @@ const MAX_ROUNDS = 50
 const RECORD_RETRY_MS = 20
 /** 连续读到这么多次不完整的记录，就当持有者写到一半退出了。 */
 const RECORD_RETRY_LIMIT = 10
-/** 认领文件放了这么久还在，说明认领者中途退出了，可以清掉。 */
+/** 认领文件放了这么久还在，说明认领者中途退出了，可以清掉（认领者的进程已经不在时不用等）。 */
 const CLAIM_STALE_MS = 10_000
 
 /** 本进程持有（或正在取得）的实例锁路径。 */
@@ -242,6 +243,13 @@ async function takeOver(path: string, record: string, stillStale: () => Promise<
 
 async function clearStaleClaim(claim: string): Promise<void> {
   try {
+    // 认领者在接管途中被杀掉（启动时点了重启、启动超时）：马上清掉，不然接下来几次启动都抢不到锁。
+    // 读和删用同步调用连着做：别的接管者可能也在清，隔久了会删掉它刚建好的新认领。
+    const holder = parsePid(readFileSync(claim, 'utf8'))
+    if (holder !== null && !pidAlive(holder)) {
+      rmSync(claim, { force: true })
+      return
+    }
     const info = await stat(claim)
     if (Date.now() - info.mtimeMs > CLAIM_STALE_MS) await rm(claim, { force: true })
   } catch {

@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -83,6 +83,38 @@ describe('settings.json (V0.1.10 design-spec 4.5)', () => {
     // 之后的写入不再动留底的那一份。
     store.update({ confirmDelete: true })
     expect(readFileSync(`${settingsPath(root)}.bad`, 'utf8')).toBe(content)
+  })
+
+  it('leaves an unusable file alone when only dsh connects, and never overwrites an earlier backup (D1)', () => {
+    const file = settingsPath(root)
+    for (const [content, backup] of [['first {', '.bad'], ['second {', '.bad-2'], ['third {', '.bad-3']] as const) {
+      writeFileSync(file, content)
+      const store = new SettingsStore(root)
+      expect(store.load()).toBe('broken')
+      store.setDsh(DSH)
+      expect(store.dsh).toEqual(DSH)
+      expect(readFileSync(file, 'utf8')).toBe(content)
+      expect(existsSync(`${file}${backup}`)).toBe(false)
+      store.update({ convertYen: false })
+      expect(readFileSync(`${file}${backup}`, 'utf8')).toBe(content)
+      expect(onDisk()).toMatchObject({ config: { convertYen: false }, dsh: DSH })
+      // 文件好了之后，dsh 的状态照常写进去。
+      store.setDsh({ ...DSH, theme: 'light' })
+      expect(onDisk().dsh).toMatchObject({ theme: 'light' })
+    }
+    expect(readFileSync(`${file}.bad`, 'utf8')).toBe('first {')
+  })
+
+  it('refuses to write or move a file that cannot be read (D1)', () => {
+    // 目录在哪个平台、什么用户下都读不出来（EISDIR），不靠权限位。
+    mkdirSync(settingsPath(root))
+    const store = new SettingsStore(root)
+    expect(store.load()).toBe('unreadable')
+    store.setDsh(DSH)
+    expect(store.dsh).toEqual(DSH)
+    expect(() => { store.update({ convertYen: false }) }).toThrow(expect.objectContaining({ code: 'promptx/settings/unavailable' }) as Error)
+    expect(store.config.convertYen).toBe(true)
+    expect(readdirSync(root)).toEqual(['settings.json'])
   })
 
   it('keeps the previous values when a write fails, and does not rewrite an unchanged dsh state (POSIX)', (ctx) => {

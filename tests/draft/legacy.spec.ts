@@ -1,6 +1,6 @@
 // 首次导入（src/companion/legacy-import.ts）和它读的旧存储单元（src/draft/legacy.ts）：真实的 dsh 存储栈，旧文件手工写好。
 
-import { chmod, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import Storage from '@deepseek-ai/dsh-storage'
@@ -65,8 +65,8 @@ async function setup(files: Record<string, string> = {}) {
     root,
     before,
     logs,
-    run: () => importLegacyData({
-      root, facility, profileHash: HASH, settings: () => SETTINGS,
+    run: (options: { signal?: AbortSignal; waitMs?: number } = {}) => importLegacyData({
+      ...options, root, facility, profileHash: HASH, settings: () => SETTINGS,
       logger: {
         info: (message: unknown, ...args: unknown[]) => { logs.push(`info ${[message, ...args].join(' ')}`) },
         warn: (message: unknown, ...args: unknown[]) => { logs.push(`warn ${[message, ...args].join(' ')}`) },
@@ -146,6 +146,58 @@ describe('importLegacyData (V0.1.10 design-spec 5.4)', () => {
     }
     expect(s.logs.filter(line => line.includes('EACCES'))).toHaveLength(2)
     expect(await snapshotTree(s.storages)).toEqual(s.before)
+  })
+})
+
+describe('an older dsh still running for this profile (D5)', () => {
+  /** V0.1.9 的实例锁，持有者是一个活着的进程（测试进程的父进程）。 */
+  async function held() {
+    const s = await setup({ [`promptx_draft_${HASH}.json`]: unit(`promptx_draft_${HASH}`, record('early')) })
+    const lock = join(s.root, 'locks', `instance-${HASH}.lock`)
+    await mkdir(join(s.root, 'locks'), { recursive: true })
+    await writeFile(lock, `${process.ppid}\n`)
+    return { ...s, lock, warnings: () => s.logs.filter(line => line.startsWith('warn')) }
+  }
+  const imported = async (root: string) => (JSON.parse(await readFile(draftPath(root, 'main'), 'utf8')) as DraftRecord).text
+
+  it('waits until it is gone, so what was typed meanwhile is imported', async () => {
+    const s = await held()
+    const importing = s.run()
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(await exists(settingsPath(s.root))).toBe(false)
+    await writeFile(join(s.storages, `promptx_draft_${HASH}.json`), unit(`promptx_draft_${HASH}`, record('typed later')))
+    await rm(s.lock)
+    await importing
+    expect(await imported(s.root)).toBe('typed later')
+    expect(s.warnings()).toEqual([])
+  })
+
+  it('imports anyway with a warning when it stays, and does not wait for a stale lock', async () => {
+    const s = await held()
+    await s.run({ waitMs: 50 })
+    expect(await imported(s.root)).toBe('early')
+    expect(s.warnings()).toHaveLength(1)
+
+    const stale = await held()
+    const old = new Date(Date.now() - 61_000)
+    await utimes(stale.lock, old, old)
+    await stale.run({ waitMs: 60_000 })
+    expect(await imported(stale.root)).toBe('early')
+    expect(stale.warnings()).toEqual([])
+  })
+
+  it('stops waiting without importing when aborted, and does not wait when there is nothing to import', async () => {
+    const s = await held()
+    const controller = new AbortController()
+    const importing = s.run({ signal: controller.signal })
+    setTimeout(() => { controller.abort() }, 50)
+    await importing
+    expect(await exists(settingsPath(s.root))).toBe(false)
+
+    await mkdir(join(s.root, 'drafts'))
+    for (const file of [settingsPath(s.root), draftPath(s.root, 'main'), draftPath(s.root, 'entry')]) await writeFile(file, 'x')
+    await s.run({ waitMs: 60_000 })
+    expect(s.logs.filter(line => line.includes('waiting'))).toHaveLength(1)
   })
 })
 

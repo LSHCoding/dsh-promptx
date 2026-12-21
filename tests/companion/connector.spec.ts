@@ -5,12 +5,15 @@ import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import type { Socket } from 'node:net'
 import { fileURLToPath } from 'node:url'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { CompanionConnector } from '../../src/companion/connector.ts'
-import { buildLaunchSpec } from '../../src/companion/launch.ts'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { background } from '../../src/background.ts'
+import { CompanionConnector, DEFAULT_TIMINGS } from '../../src/companion/connector.ts'
+import { buildLaunchSpec, spawnCompanion } from '../../src/companion/launch.ts'
 import { readDiscovery } from '../../src/local/discovery.ts'
 import { pidAlive } from '../../src/local/process-utils.ts'
+import { encodeFrame } from '../../src/shared/ndjson.ts'
 import type { ConnectorOptions, HostLogger, HostPeer, LaunchSpec } from '../../src/services.ts'
 import { PromptxError } from '../../src/shared/errors.ts'
 import { PROTOCOL_VERSION, type AuthResult } from '../../src/shared/protocol.ts'
@@ -337,6 +340,32 @@ describe('losing the companion', () => {
     expect(startedPids().every(pid => !pidAlive(pid))).toBe(true)
   })
 
+  it('gives up after three starts in a row that time out with the default proportions (P4)', async () => {
+    script({ mode: 'no-server' })
+    // 默认时序整体缩小到四十分之一：每次都等满启动超时，3 次早就超出了 30 秒。
+    const timings = Object.fromEntries(Object.entries(DEFAULT_TIMINGS).map(([key, value]) => (
+      [key, key.endsWith('Limit') ? value : Array.isArray(value) ? value.map(ms => ms / 40) : value / 40]
+    ))) as typeof DEFAULT_TIMINGS
+    const h = create({ timings })
+    h.connector.start()
+    await waitFor(() => h.connector.state() === 'failed', 'failed')
+    expect(h.connector.restartsExhausted()).toBe(true)
+    expect(h.spawns).toBe(3)
+    expect(h.connector.error()).toEqual({ code: 'promptx/companion/handshake-timeout' })
+  })
+
+  it('counts from zero again after the companion ran for a while', async () => {
+    const h = create({ timings: { ...FAST, restartWindowMs: 150 } })
+    h.connector.start()
+    for (let nth = 1; nth <= 5; nth++) {
+      const pid = await running(h, nth)
+      await sleep(200)
+      process.kill(pid, 'SIGKILL')
+    }
+    await running(h, 6)
+    expect(h.connector.restartsExhausted()).toBe(false)
+  })
+
   it('kills a companion that stops answering heartbeats, then starts a new one', async () => {
     script({ mode: 'hang' })
     const h = create({ timings: { ...FAST, heartbeatMs: 40 } })
@@ -442,10 +471,99 @@ describe('stop and restart', () => {
     const restarting = h.connector.restart()
     await h.connector.close('host-closing')
     await restarting
-    await waitFor(() => !pidAlive(pid), 'companion left')
+    await sleep(150)
+    // 新的启动命令还没准备好：旧的一点没动（P6）。
+    expect(startedPids()).toEqual([pid])
+    expect(pidAlive(pid)).toBe(true)
+    expect(count('shutdown restart')).toBe(0)
+    expect(h.connector.state()).toBe('stopped')
+  })
+
+  it('keeps the running companion when a restart cannot be prepared', async () => {
+    let fail = false
+    const h = create({ prepareLaunch: () => fail ? Promise.reject(new PromptxError('promptx/runtime/download-failed')) : mockSpec() })
+    h.connector.start()
+    const pid = await running(h)
+    fail = true
+    await h.connector.restart()
+    await waitFor(() => h.warnings.some(line => line.includes('postponed')), 'postponed')
+    expect(h.connector.state()).toBe('running')
+    expect(h.connector.pid()).toBe(pid)
+  })
+
+  // P6：换到一半时 dsh 退出、插件停用。
+  it.each(['normal', 'stubborn'] as const)('close() finishes a replacement that has begun, within 4 s and without leaving timers (%s companion)', async (mode) => {
+    const refedTimers = () => process.getActiveResourcesInfo().filter(name => name === 'Timeout').length
+    const timersBefore = refedTimers()
+    script({ mode })
+    const h = create({ timings: DEFAULT_TIMINGS })
+    h.connector.start()
+    const pid = await running(h)
+    script({ mode: 'normal' })
+    await h.connector.restart()
+    await waitFor(() => count('shutdown restart') === 1, 'old one asked to leave')
+    const started = performance.now()
+    await h.connector.close('host-closing')
+    expect(performance.now() - started).toBeLessThan(4_000)
+    expect(pidAlive(pid)).toBe(false)
+    expect(h.connector.state()).toBe('stopped')
+    expect(h.states.at(-1)).toBe('stopped')
+    expect(refedTimers()).toBeLessThanOrEqual(timersBefore)
+    await waitFor(() => startedPids().length === 2, 'new companion up')
+    expect(pidAlive(startedPids()[1] ?? 0)).toBe(true)
+  })
+
+  it('does not start a new one when stop() arrives during a replacement, even if close() follows', async () => {
+    const h = create()
+    h.connector.start()
+    const pid = await running(h)
+    await h.connector.restart()
+    await waitFor(() => count('shutdown restart') === 1, 'old one asked to leave')
+    const stopping = h.connector.stop('runtime-delete')
+    await h.connector.close('host-closing')
+    await stopping
+    expect(pidAlive(pid)).toBe(false)
     await sleep(150)
     expect(startedPids()).toEqual([pid])
-    expect(h.connector.state()).toBe('stopped')
+  })
+
+  it('starts again when restart() arrives while stop() waits for a replacement', async () => {
+    const h = create()
+    h.connector.start()
+    await running(h)
+    await h.connector.restart()
+    await waitFor(() => count('shutdown restart') === 1, 'old one asked to leave')
+    const stopping = h.connector.stop('runtime-delete')
+    await h.connector.restart()
+    await stopping
+    await running(h, 2)
+    expect(startedPids().filter(pid => pidAlive(pid))).toHaveLength(1)
+  })
+
+  it('launches nothing when close() interrupts the first import after a restart click', async () => {
+    let imported = false
+    const h = create({
+      // 像 legacy-import.ts 等旧版 dsh 退出那样：被打断就返回，没有导入。
+      beforeSpawn: signal => new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          imported = true
+          resolve()
+        }, 5_000)
+        signal.addEventListener('abort', () => {
+          clearTimeout(timer)
+          resolve()
+        }, { once: true })
+      }),
+    })
+    h.connector.start()
+    await waitFor(() => h.prepares === 1, 'waiting to import')
+    await h.connector.restart()
+    await waitFor(() => h.prepares === 2, 'waiting to import again')
+    await sleep(50)
+    await h.connector.close('host-closing')
+    await sleep(150)
+    expect(imported).toBe(false)
+    expect(startedPids()).toEqual([])
   })
 
   it('lets a later stop() win over a restart that is still stopping', async () => {
@@ -471,10 +589,11 @@ describe('stop and restart', () => {
     writeFileSync(join(run, 'companion.json'), JSON.stringify({ version: 1, pid: child.pid, endpoint: join(run, `s-${'0'.repeat(32)}.sock`) }))
     script({ mode: 'normal' })
 
-    const wary = create({ commandLine: () => Promise.resolve(`node app --promptx-companion=${root} other --promptx-mode=normal`), prepareLaunch: () => Promise.reject(new Error('stop here')) })
+    const wary = create({ commandLine: () => Promise.resolve(`node app --promptx-companion=${root} other --promptx-mode=normal`), spawn: () => ({ pid: undefined }) })
     await wary.connector.restart()
+    await waitFor(() => wary.warnings.some(line => line.includes('leaving it alone')), 'left alone')
+    await waitFor(() => wary.spawns === 1, 'went on')
     expect(pidAlive(child.pid!)).toBe(true)
-    expect(wary.warnings.some(line => line.includes('leaving it alone'))).toBe(true)
     await wary.connector.close('next case')
 
     const h = create()
@@ -496,10 +615,11 @@ describe('updating a running companion', () => {
       },
     })
     h.connector.start()
-    expect(await running(h)).not.toBe(old.pid)
+    expect(await running(h, 2)).not.toBe(old.pid)
     expect(count('shutdown update')).toBe(1)
-    expect(h.states).toEqual(['starting', 'waiting-runtime', 'restarting', 'starting', 'running'])
-    expect(h.ready[0]?.app.appVersion).toBe('0.1.10')
+    // 准备期间旧的照常用（P2）。
+    expect(h.states).toEqual(['starting', 'running', 'restarting', 'starting', 'running'])
+    expect(h.ready.map(({ app }) => app.appVersion)).toEqual(['0.1.9', '0.1.10'])
   })
 
   it('replaces another build of the same version only once', async () => {
@@ -509,11 +629,12 @@ describe('updating a running companion', () => {
     // 换上去的还是别的构建（另一个 dsh 又换回来了）：不再替换，否则两个 dsh 会没完没了。
     const h = create({ timings: { ...FAST, reconnectWaitMs: 100 } })
     h.connector.start()
-    await running(h)
+    await running(h, 2)
     expect(count('shutdown update')).toBe(1)
     quit('restart')
     await waitFor(() => h.connector.state() !== 'running', 'left')
-    await running(h, 2)
+    await running(h, 3)
+    await sleep(100)
     expect(count('shutdown update')).toBe(1)
   })
 
@@ -534,6 +655,8 @@ describe('updating a running companion', () => {
     const h = create({ prepareLaunch: () => Promise.reject(new PromptxError('promptx/runtime/download-failed')) })
     h.connector.start()
     expect(await running(h)).toBe(old.pid)
+    await waitFor(() => h.warnings.some(line => line.includes('postponed')), 'postponed')
+    expect(h.connector.state()).toBe('running')
     expect(count('shutdown update')).toBe(0)
   })
 
@@ -572,6 +695,178 @@ describe('updating a running companion', () => {
     h.connector.start()
     expect(await running(h)).not.toBe(old.pid)
     expect(fake.requests()).toEqual(['hello', 'auth', 'shutdown'])
+  })
+
+  /** 一个和小程序无关的进程，假的小程序报它的进程号。 */
+  function bystander(): number {
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+    manual.push(child)
+    return child.pid!
+  }
+
+  /** 准备更新要等测试放行。 */
+  function heldPrepare() {
+    const gate = Promise.withResolvers<undefined>()
+    const state = { called: 0, open: () => { gate.resolve(undefined) } }
+    return { state, prepareLaunch: async () => {
+      state.called += 1
+      await gate.promise
+      return mockSpec()
+    } }
+  }
+
+  it('keeps an older companion usable while the update is prepared, and a user quit meanwhile sticks (P1, P2)', async () => {
+    script({ version: '0.1.9' })
+    const old = openByUser()
+    await waitFor(() => readDiscovery(root) !== null, 'old companion')
+    const { state, prepareLaunch } = heldPrepare()
+    const h = create({ prepareLaunch, timings: { ...FAST, heartbeatMs: 20 } })
+    h.connector.start()
+    expect(await running(h)).toBe(old.pid)
+    await waitFor(() => state.called === 1, 'preparing')
+    await expect(h.connector.peer()!.request('library.hasTitle', { title: 'taken' })).resolves.toEqual({ exists: true })
+    quit('user-quit')
+    await waitFor(() => h.connector.state() === 'stopped', 'stopped')
+    state.open()
+    await sleep(200)
+    expect(h.connector.state()).toBe('stopped')
+    expect(startedPids()).toEqual([old.pid])
+  })
+
+  it.each(['user-quit', null])('does not signal a companion with another protocol whose connection closed during the update (bye %s) (P1)', async (bye) => {
+    const pid = bystander()
+    let socket!: Socket
+    const fake = await startFakeServer(root, { protocol: PROTOCOL_VERSION - 1, version: '0.1.9', pid, onAuthenticated: (s) => { socket = s } })
+    fakes.push(fake)
+    const { state, prepareLaunch } = heldPrepare()
+    const h = create({ prepareLaunch })
+    h.connector.start()
+    await waitFor(() => state.called === 1, 'preparing')
+    expect(h.connector.peer()).toBeNull()
+    expect(h.processes).toEqual([`connected ${pid}`])
+    if (bye !== null) socket.write(encodeFrame({ jsonrpc: '2.0', method: 'bye', params: { reason: bye } }))
+    await sleep(50)
+    await fake.close()
+    if (bye === null) await waitFor(() => state.called === 2, 'preparing again')
+    else await waitFor(() => h.connector.state() === 'stopped', 'stopped')
+    state.open()
+    if (bye === null) await running(h)
+    else await sleep(150)
+    expect(startedPids()).toHaveLength(bye === null ? 1 : 0)
+    expect(pidAlive(pid)).toBe(true)
+    expect(fake.requests()).toEqual(['hello', 'auth'])
+  })
+
+  it.each([PROTOCOL_VERSION, PROTOCOL_VERSION - 1])('waits for the runtime lease before preparing an update (protocol %d) (P3)', async (protocol) => {
+    const fake = await startFakeServer(root, { protocol, version: '0.1.9', pid: bystander() })
+    fakes.push(fake)
+    const lease = Promise.withResolvers<undefined>()
+    const { state, prepareLaunch } = heldPrepare()
+    const h = create({ prepareLaunch, onProcess: async () => { await lease.promise } })
+    h.connector.start()
+    await waitFor(() => fake.requests().includes('auth'), 'connected')
+    await sleep(100)
+    expect(state.called).toBe(0)
+    lease.resolve(undefined)
+    await waitFor(() => state.called === 1, 'preparing')
+  })
+
+  it('does not update when the lease cannot be written (P3)', async () => {
+    fakes.push(await startFakeServer(root, { version: '0.1.9', pid: bystander() }))
+    const h = create({ onProcess: () => Promise.reject(new Error('ENOSPC')) })
+    h.connector.start()
+    await running(h)
+    await waitFor(() => h.warnings.some(line => line.includes('postponed')), 'postponed')
+    expect(h.prepares).toBe(0)
+  })
+
+  it.each([PROTOCOL_VERSION, PROTOCOL_VERSION - 1])('replaces the older companion that won the start race, once (protocol %d) (P5)', async (protocol) => {
+    let spawned = 0
+    const pid = bystander()
+    const h = create({
+      spawn: (spec, onExit) => {
+        spawned += 1
+        if (spawned > 1) return spawnCompanion(spec, onExit)
+        // 自己启动的没拿到锁，以 0 退出；连上的是另一个 dsh 启动的旧版本。
+        onExit({ code: 0, signal: null })
+        background(console, 'fake', startFakeServer(root, {
+          protocol,
+          version: '0.1.9',
+          pid,
+          onShutdown: () => {
+            process.kill(pid, 'SIGKILL')
+            background(console, 'fake', fakes[0]!.close())
+          },
+        }).then(fake => fakes.push(fake)))
+        return { pid: undefined }
+      },
+    })
+    h.connector.start()
+    await waitFor(() => h.ready.at(-1)?.app.appVersion === '0.1.10', 'own version running')
+    expect(fakes[0]!.requests()).toEqual(['hello', 'auth', 'shutdown'])
+    expect(spawned).toBe(2)
+  })
+
+  it('does not go round in circles when the replacement is an older version again (P5)', async () => {
+    script({ version: '0.1.9' })
+    openByUser()
+    await waitFor(() => readDiscovery(root) !== null, 'old companion')
+    const h = create()
+    h.connector.start()
+    await running(h, 2)
+    await sleep(200)
+    expect(count('shutdown update')).toBe(1)
+    expect(h.connector.state()).toBe('running')
+  })
+
+  it('restart() after a protocol mismatch only connects again and leaves the newer companion alone (P7)', async () => {
+    const pid = bystander()
+    const fake = await startFakeServer(root, { protocol: PROTOCOL_VERSION + 1, version: '0.2.0', pid })
+    fakes.push(fake)
+    const h = create({ commandLine: () => Promise.resolve(`Electron app --promptx-companion=${root} --promptx-mode=normal`) })
+    h.connector.start()
+    await waitFor(() => h.connector.state() === 'failed', 'failed')
+    await h.connector.restart()
+    await waitFor(() => fake.connections() === 2 && h.connector.state() === 'failed', 'failed again')
+    expect(h.connector.error()?.code).toBe('promptx/companion/protocol-mismatch')
+    await sleep(150)
+    expect(fake.requests()).toEqual(['hello', 'auth', 'hello', 'auth'])
+    expect(pidAlive(pid)).toBe(true)
+    expect(startedPids()).toEqual([])
+  })
+
+  it.runIf(process.platform !== 'win32')('stop(runtime-delete) refuses when it cannot end the companion (P3)', async () => {
+    const pid = bystander()
+    fakes.push(await startFakeServer(root, { silent: true, pid }))
+    const kill = process.kill.bind(process)
+    const spy = vi.spyOn(process, 'kill').mockImplementation((target, signal) => signal === 0 ? kill(target, signal) : true)
+    try {
+      const h = create({ timings: { ...FAST, connectMs: 50, killWaitMs: 50 }, commandLine: () => Promise.resolve(`Electron app --promptx-companion=${root} --promptx-mode=normal`) })
+      await expect(h.connector.stop('runtime-delete')).rejects.toMatchObject({ code: 'promptx/runtime/in-use' })
+      expect(h.connector.state()).toBe('stopped')
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('stop(runtime-delete) asks a companion it is not connected to, too (P3)', async () => {
+    const pid = bystander()
+    const fake = await startFakeServer(root, {
+      protocol: PROTOCOL_VERSION + 1,
+      version: '0.2.0',
+      pid,
+      onShutdown: () => {
+        process.kill(pid, 'SIGKILL')
+        background(console, 'fake', fake.close())
+      },
+    })
+    fakes.push(fake)
+    const h = create()
+    h.connector.start()
+    await waitFor(() => h.connector.state() === 'failed', 'failed')
+    await h.connector.stop('runtime-delete')
+    expect(fake.requests()).toEqual(['hello', 'auth', 'hello', 'auth', 'shutdown'])
+    expect(h.connector.state()).toBe('stopped')
   })
 })
 
