@@ -58,6 +58,24 @@ async function flush(): Promise<void> {
   })
 }
 
+describe('小窗没有运行（V0.1.10）', () => {
+  it('全局快捷键的输入框和录制按钮停用并说明原因；运行中时可以改', () => {
+    const { unmount } = renderPage(makeStatus({ companion: { state: 'stopped' } }))
+    expect(input('全局快捷键').disabled).toBe(true)
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: '录制' }).disabled).toBe(true)
+    expect(screen.getByText('小窗没有运行，不能修改全局快捷键。')).toBeTruthy()
+    unmount()
+    renderPage(makeStatus())
+    expect(input('全局快捷键').disabled).toBe(false)
+    expect(screen.queryByText('小窗没有运行，不能修改全局快捷键。')).toBeNull()
+  })
+
+  it('说明里写了 dsh 退出后小窗继续运行，从菜单栏图标退出', () => {
+    const { container } = renderPage(makeStatus())
+    expect(container.querySelector('[data-promptx-more-settings]')?.textContent).toContain('「退出 PromptX」')
+  })
+})
+
 describe('页面内容（V0.1.6 追加 1、追加 3）', () => {
   it('只留小窗一组：状态、运行时、下载源、全局快捷键；顶部说明其他设置在设置窗口里', () => {
     const { container } = renderPage(makeStatus())

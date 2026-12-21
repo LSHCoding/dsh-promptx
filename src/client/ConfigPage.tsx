@@ -113,6 +113,8 @@ function ConfigForm(props: {
           defaultShortcut={status.defaultShortcut}
           error={errors.globalShortcut}
           disabled={saving}
+          // 快捷键由小窗登记，保存时经小窗写入，没连上时保存会失败。
+          offline={status.companion.state !== 'running'}
           onChange={(value) => {
             form.stage('globalShortcut', value)
           }}
@@ -680,7 +682,7 @@ function RuntimeSourceField({ t, value, error, disabled, onChange }: {
   )
 }
 
-function ShortcutField({ t, value, platform, defaultShortcut, error, disabled, onChange }: {
+function ShortcutField({ t, value, platform, defaultShortcut, error, disabled, offline, onChange }: {
   t: PromptxTranslate
   value: string
   /** 运行 dsh 的电脑的平台：快捷键是注册在那台电脑上的，显示和录制都按它（⌘ 还是 Win）。 */
@@ -688,6 +690,8 @@ function ShortcutField({ t, value, platform, defaultShortcut, error, disabled, o
   defaultShortcut: string
   error: ConfigFieldError | undefined
   disabled: boolean
+  /** 小窗没有运行：输入框和「录制」停用，提示里说明原因。 */
+  offline: boolean
   onChange: (value: string) => void
 }): ReactNode {
   const id = useId()
@@ -695,9 +699,10 @@ function ShortcutField({ t, value, platform, defaultShortcut, error, disabled, o
   const recordButton = useRef<HTMLButtonElement>(null)
   const normalized = normalizeShortcut(value)
   const preview = normalized !== '' && parseAccelerator(normalized).ok ? formatAccelerator(normalized, platform) : null
-  const hint = recording
+  const normalHint = recording
     ? t('shortcutRecording')
     : t('shortcutHint', { default: defaultShortcut === '' ? '—' : formatAccelerator(defaultShortcut, platform) })
+  const hint = offline ? t('shortcutNeedsCompanion') : normalHint
 
   // 录制：按下「录制」后监听这个按钮上的一次 keydown，换算成 Electron 加速键写法填进输入框（只是暂存，保存后才生效）。
   const onRecordKey = (event: KeyboardEvent<HTMLButtonElement>): void => {
@@ -731,7 +736,7 @@ function ShortcutField({ t, value, platform, defaultShortcut, error, disabled, o
           type="text"
           value={value}
           placeholder={t('shortcutPlaceholder')}
-          disabled={disabled}
+          disabled={disabled || offline}
           spellCheck={false}
           autoComplete="off"
           aria-invalid={error === undefined ? undefined : true}
@@ -745,7 +750,7 @@ function ShortcutField({ t, value, platform, defaultShortcut, error, disabled, o
           ref={recordButton}
           aria-pressed={recording}
           aria-describedby={`${id}-message`}
-          disabled={disabled}
+          disabled={disabled || offline}
           onClick={() => {
             // macOS 上的 Safari、Firefox 点按钮不会把焦点给它，按键就到不了这里的 onKeyDown；开始录制时主动拿焦点。
             if (!recording) recordButton.current?.focus()

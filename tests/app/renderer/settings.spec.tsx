@@ -343,7 +343,7 @@ describe('SettingsApp', () => {
     expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('关于')
     expect(screen.getByText('0.1.6')).toBeTruthy()
     expect(screen.getByText('Electron 44.10.2')).toBeTruthy()
-    expect(screen.getByText('test')).toBeTruthy()
+    expect(screen.getByText('已连接（test）')).toBeTruthy()
     // 上下方向键在分区之间移动。
     fireEvent.keyDown(within(nav).getByRole('button', { name: '关于' }), { key: 'ArrowUp' })
     expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('优化')
@@ -436,5 +436,47 @@ describe('SettingsApp', () => {
     expect(document.body.hasAttribute('data-ds-dark-theme')).toBe(true)
     expect(document.title).toBe('PromptX Settings')
     expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Shortcuts')
+  })
+})
+
+describe('关于：DeepSeek Harness 和开机自启（V0.1.10）', () => {
+  async function about(initial: SettingsSnapshot): Promise<Started> {
+    const started = await mount(initial)
+    fireEvent.click(within(screen.getByRole('navigation', { name: '设置分区' })).getByRole('button', { name: '关于' }))
+    return started
+  }
+
+  it('没有连着 dsh 时显示「未连接」并停用「在 DeepSeek Harness 中打开」', async () => {
+    await about(snapshot({ config: config({ dsh: null }) }))
+    expect(screen.getByText('未连接')).toBeTruthy()
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: /在 DeepSeek Harness 中打开/ }).disabled).toBe(true)
+    expect(screen.queryByText('运行时下载')).toBeNull()
+  })
+
+  it('连着 dsh 时显示 profile 名，按钮可用', async () => {
+    await about(snapshot())
+    expect(screen.getByText('已连接（test）')).toBeTruthy()
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: /在 DeepSeek Harness 中打开/ }).disabled).toBe(false)
+  })
+
+  it('开机自启开关按快照显示，点击调用 setAutostart；失败时显示错误', async () => {
+    const { bridge, controller } = await about(snapshot({ autostart: { supported: true, enabled: false } }))
+    const toggle = screen.getByRole('switch', { name: '开机自启' })
+    expect(toggle.getAttribute('aria-checked')).toBe('false')
+    expect(screen.getByText('登录后在后台启动 PromptX，不显示小窗。')).toBeTruthy()
+    await act(async () => { fireEvent.click(toggle) })
+    expect(bridge.settings.setAutostart).toHaveBeenLastCalledWith(true)
+    act(() => { bridge.emit('settings.state', snapshot({ autostart: { supported: true, enabled: true } })) })
+    expect(screen.getByRole('switch', { name: '开机自启' }).getAttribute('aria-checked')).toBe('true')
+    bridge.settings.setAutostart.mockResolvedValueOnce(fail('promptx/settings/unavailable'))
+    await act(async () => { fireEvent.click(screen.getByRole('switch', { name: '开机自启' })) })
+    expect(controller.store.getState().notice).toMatchObject({ tone: 'error', section: 'about' })
+    expect(screen.getByRole('alert').textContent).toContain('无法更改开机自启')
+    expect(screen.getByRole('switch', { name: '开机自启' }).getAttribute('aria-checked')).toBe('true')
+  })
+
+  it('不支持时不显示开机自启', async () => {
+    await about(snapshot({ autostart: { supported: false, enabled: false } }))
+    expect(screen.queryByRole('switch', { name: '开机自启' })).toBeNull()
   })
 })

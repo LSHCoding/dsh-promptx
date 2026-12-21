@@ -362,6 +362,13 @@ export class SettingsController {
     if (result.value.navigated) this.showNotice('info', translate(this.locale(), 'settings.about.openedInDsh'), 'about')
   }
 
+  /** 开关的状态以主进程推回的快照为准；失败时快照不变，开关留在原位，另给一条错误提示。 */
+  async setAutostart(enabled: boolean): Promise<void> {
+    const result = await this.bridge.settings.setAutostart(enabled)
+    if (this.disposed || result.ok) return
+    this.showNotice('error', translate(this.locale(), 'settings.about.autostartFailed', { reason: errorReason(this.locale(), result.error) }), 'about')
+  }
+
   async close(): Promise<void> {
     this.cancelRecording()
     await this.flushInstruction()

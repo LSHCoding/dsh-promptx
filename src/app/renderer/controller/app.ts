@@ -155,10 +155,10 @@ export class AppController {
     )
     this.layout.syncMinWidth()
     await Promise.all([
-      this.loadConfig(),
       this.loadPrefs(),
       this.draft.load(),
-      this.optimize.restore(),
+      // 先有配置才知道有没有 dsh，没有就不问会话。
+      this.loadConfig().then(() => this.optimize.restore()),
     ])
   }
 
@@ -203,6 +203,7 @@ export class AppController {
 
   private applyConfig(config: ResolvedConfig): void {
     this.store.update(state => ({ ...state, config, locale: config.resolvedLocale, theme: config.resolvedTheme }))
+    this.optimize.onDshChanged(config.dsh?.id ?? null)
     this.editor.setInputConversions({ middleDot: config.convertMiddleDot, yen: config.convertYen })
     this.applyLabels()
     this.draft.checkLibraryDir(config.libraryDir)

@@ -16,7 +16,7 @@ export const zh = {
   reconnecting: '和 PromptX 插件的连接断了，正在重连；下面显示的可能不是最新状态。',
 
   sectionWindow: '小窗',
-  moreSettings: '工具栏快捷键、中文输入转换、Prompt 库和优化指令在 PromptX 设置窗口里修改。也可以点小窗工具栏右侧的齿轮，或者菜单栏、托盘图标里的「设置…」打开。',
+  moreSettings: '工具栏快捷键、中文输入转换、Prompt 库和优化指令在 PromptX 设置窗口里修改。也可以点小窗工具栏右侧的齿轮，或者菜单栏、托盘图标里的「设置…」打开。dsh 退出后小窗继续运行，要关闭它，用菜单栏图标里的「退出 PromptX」。',
   openSettingsWindow: '打开 PromptX 设置',
 
   statusLabel: '状态',
@@ -74,6 +74,7 @@ export const zh = {
 
   shortcutLabel: '全局快捷键',
   shortcutPlaceholder: '留空表示不用全局快捷键',
+  shortcutNeedsCompanion: '小窗没有运行，不能修改全局快捷键。',
   shortcutHint: '在任何应用里呼出或隐藏小窗，默认 {default}。留空时只能从菜单栏图标打开小窗。',
   shortcutRecording: '请按下新的组合键，按 Esc 取消。',
   shortcutPreview: '显示为 {shortcut}',
@@ -131,7 +132,7 @@ export const en: Record<PromptxLocaleKey, string> = {
   reconnecting: 'Lost the connection to the PromptX plugin; reconnecting. The status below may be out of date.',
 
   sectionWindow: 'PromptX window',
-  moreSettings: 'Change the toolbar shortcuts, Chinese input conversions, prompt library, and optimization instruction in the PromptX settings window. You can also open it with the gear at the right of the PromptX toolbar, or Settings… in the menu bar or tray icon.',
+  moreSettings: 'Change the toolbar shortcuts, Chinese input conversions, prompt library, and optimization instruction in the PromptX settings window. You can also open it with the gear at the right of the PromptX toolbar, or Settings… in the menu bar or tray icon. The window keeps running after dsh quits; to close it, use Quit PromptX in the menu bar icon.',
   openSettingsWindow: 'Open PromptX settings',
 
   statusLabel: 'Status',
@@ -189,6 +190,7 @@ export const en: Record<PromptxLocaleKey, string> = {
 
   shortcutLabel: 'Global shortcut',
   shortcutPlaceholder: 'Leave empty for no global shortcut',
+  shortcutNeedsCompanion: 'The PromptX window is not running, so the global shortcut can\'t be changed.',
   shortcutHint: 'Shows or hides the PromptX window from any app. The default is {default}. When empty, open the window from the menu bar icon.',
   shortcutRecording: 'Press the new key combination, or Esc to cancel.',
   shortcutPreview: 'Shown as {shortcut}',

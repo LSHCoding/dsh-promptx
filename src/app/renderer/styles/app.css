@@ -1849,6 +1849,10 @@ body[data-ds-dark-theme] .px-editor-area {
   padding: 0 12px 12px;
 }
 
+.px-composer-wrap > .px-session-empty-text {
+  margin: 0 0 8px;
+}
+
 .px-composer {
   display: flex;
   flex-direction: column;

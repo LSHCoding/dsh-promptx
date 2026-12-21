@@ -74,12 +74,13 @@ function EmptyState(): ReactElement {
   const shortcuts = useAppState(state => state.config?.windowShortcuts)
   const blank = useAppState(state => state.draft.load !== 'ready' || state.editor.status === 'blank')
   const submitting = useAppState(state => state.optimize.submitting)
+  const offline = useAppState(state => state.config?.dsh === null)
   const shortcut = formatShortcut(windowShortcut('optimize', shortcuts), platform)
   return (
     <div className="px-session-empty">
       <div className="px-session-empty-badge"><Icon name="optimize" size={20} /></div>
       <p className="px-session-empty-title">{t('session.emptyTitle')}</p>
-      <p className="px-session-empty-text">{t('session.emptyBody')}</p>
+      <p className="px-session-empty-text">{t(offline ? 'toast.optimizeNeedsDsh' : 'session.emptyBody')}</p>
       <button
         type="button"
         className="px-button px-session-empty-action"
@@ -102,10 +103,12 @@ function Round({ round, model }: { round: OptimizeRound; model: string }): React
   const controller = useController()
   const t = useT()
   const locale = useAppState(state => state.locale)
+  const detached = useAppState(state => state.optimize.detached)
   const retry = (
     <button
       type="button"
       className="px-button"
+      disabled={detached}
       onClick={() => {
         run(controller.optimize.retry(round.id))
       }}
@@ -312,6 +315,7 @@ function ChatInput(): ReactElement {
   const submitting = useAppState(state => state.optimize.submitting)
   const emptySession = useAppState(state => state.optimize.session === null)
   const running = useAppState(state => state.optimize.session?.rounds.some(round => round.status === 'running') ?? false)
+  const detached = useAppState(state => state.optimize.detached)
   const placeholder = t(emptySession ? 'session.initialPlaceholder' : 'session.followupPlaceholder')
   const input = useRef<HTMLTextAreaElement>(null)
   useFocusTarget('followup', input)
@@ -323,6 +327,7 @@ function ChatInput(): ReactElement {
   }
   return (
     <div className="px-composer-wrap">
+      {detached ? <p className="px-session-empty-text" role="status">{t('session.detached')}</p> : null}
       <div
         className="px-composer"
         onMouseDown={(event) => {
@@ -338,6 +343,7 @@ function ChatInput(): ReactElement {
           className="px-followup-input"
           rows={2}
           value={followup}
+          disabled={detached}
           placeholder={placeholder}
           aria-label={placeholder}
           spellCheck={false}
@@ -368,7 +374,7 @@ function ChatInput(): ReactElement {
                 className="px-send"
                 aria-label={t('session.send')}
                 title={t('session.send')}
-                disabled={submitting || isBlank(followup)}
+                disabled={submitting || detached || isBlank(followup)}
                 onClick={() => {
                   run(controller.optimize.sendMessage())
                 }}

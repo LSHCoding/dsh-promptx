@@ -481,17 +481,35 @@ function OptimizeSection({ controller, state, data, t }: SectionProps): ReactEle
 }
 
 function AboutSection({ controller, state, data, t }: SectionProps): ReactElement {
+  const id = useId()
   const electron = state.snapshot?.electronVersion ?? data.runtime.version
+  const dsh = state.snapshot?.config?.dsh ?? null
+  const autostart = state.snapshot?.autostart
   return (
     <>
       <Group title={t('settings.about.appGroup')}>
         <Row label={t('settings.about.version')}><span className="px-settings-value">{data.hostVersion}</span></Row>
         <Row label={t('settings.about.runtime')}><span className="px-settings-value">{t('settings.about.runtimeValue', { version: electron })}</span></Row>
-        <Row label={t('settings.about.profile')}><span className="px-settings-value">{state.snapshot?.config?.dsh?.profile ?? '—'}</span></Row>
+        <Row label={t('settings.about.dshStatus')}>
+          <span className="px-settings-value">
+            {dsh === null ? t('settings.about.dshDisconnected') : t('settings.about.dshConnected', { profile: dsh.profile })}
+          </span>
+        </Row>
+        {autostart?.supported === true
+          ? (
+            <Row label={t('settings.about.autostart')} labelFor={`${id}-autostart`} hint={t('settings.about.autostartHint')}>
+              <Switch
+                id={`${id}-autostart`}
+                checked={autostart.enabled}
+                onChange={(next) => { runTask(controller.setAutostart(next)) }}
+              />
+            </Row>
+          )
+          : null}
       </Group>
       <Group title={t('settings.about.dshGroup')}>
         <Row label={t('settings.about.pluginPage')} hint={t('settings.about.pluginPageHint')}>
-          <button type="button" className="px-button px-button-sm" onClick={() => { runTask(controller.openInDsh()) }}>
+          <button type="button" className="px-button px-button-sm" disabled={dsh === null} onClick={() => { runTask(controller.openInDsh()) }}>
             {t('settings.about.openInDsh')}
             <Icon name="open" size={14} />
           </button>

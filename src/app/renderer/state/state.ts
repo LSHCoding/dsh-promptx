@@ -87,6 +87,8 @@ export interface OptimizeSlice {
   submitting: boolean
   /** 聊天输入框里的文字。 */
   followup: string
+  /** 会话属于已经退出或换掉的 dsh：内容还在，不能追加和重试。 */
+  detached: boolean
 }
 
 export interface DialogButton {
@@ -197,7 +199,7 @@ export function initialState(platform: string, locale: Locale, theme: 'light' | 
       previewHeight: panes.previewHeight,
       sessionWidth: panes.sessionWidth,
     },
-    optimize: { session: null, paneOpen: false, submitting: false, followup: '' },
+    optimize: { session: null, paneOpen: false, submitting: false, followup: '', detached: false },
     dialog: null,
     toast: null,
     menu: null,

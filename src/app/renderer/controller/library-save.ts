@@ -100,8 +100,11 @@ export class LibrarySave {
     let folderOptions: readonly string[] = []
     let formError: string | undefined
     let manual = false
+    let offline = false
     if (retry === null) {
-      const [metadata, folders] = await Promise.all([this.suggestMetadata(body), this.getFolders(libraryDir)])
+      // dsh 没开时不发生成请求，直接让用户手填；配置还没到时照常请求。
+      offline = this.ctx.store.getState().config?.dsh === null
+      const [metadata, folders] = await Promise.all([offline ? null : this.suggestMetadata(body), this.getFolders(libraryDir)])
       if (this.cancelled(generation, libraryDir)) return 'cancelled'
       manual = metadata === null
       form = { title: metadata?.title ?? '', tags: metadata?.tags.join(', ') ?? '' }
@@ -116,7 +119,7 @@ export class LibrarySave {
         const generated = !manual && retry === null && formError === undefined
         const choice = await this.dialogs.open({
           title: text(this.ctx, 'dialog.saveMetadata.title'),
-          ...(manual ? { message: text(this.ctx, 'dialog.saveMetadata.manual') } : {}),
+          ...(manual ? { message: text(this.ctx, offline ? 'dialog.saveMetadata.offline' : 'dialog.saveMetadata.manual') } : {}),
           ...(generated ? { message: text(this.ctx, 'dialog.saveMetadata.generated') } : {}),
           ...(formError === undefined ? {} : { error: formError }),
           buttons: [

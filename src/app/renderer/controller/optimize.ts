@@ -42,6 +42,8 @@ export class Optimize {
   private autoOpenedSessionId: string | null = null
   /** 聊天栏发起的第一轮被丢弃时，可以把已提交的文字放回输入框。 */
   private chatStartedSessionId: string | null = null
+  /** 当前连着的 dsh 的编号；undefined 表示还没收到过配置，null 表示没有连着的 dsh。 */
+  private dshId: number | null | undefined = undefined
 
   constructor(
     private readonly ctx: Context,
@@ -82,7 +84,7 @@ export class Optimize {
     const running = this.runningRound()?.id
     const result = await this.ctx.bridge.call('optimize.cancel', {})
     if (!result.ok) {
-      this.toasts.error(describe(this.ctx, result.error))
+      this.toasts.error(this.describeRequestError(result.error))
       return
     }
     const session = result.value.session
@@ -102,7 +104,7 @@ export class Optimize {
   async sendMessage(): Promise<void> {
     this.toasts.beginAction()
     const followup = this.state.followup
-    if (isBlank(followup) || this.state.submitting || this.runningRound() !== undefined) return
+    if (isBlank(followup) || this.state.submitting || this.runningRound() !== undefined || this.state.detached) return
     await this.submit(followup, this.state.session === null ? 'chat' : 'followup')
   }
 
@@ -115,7 +117,7 @@ export class Optimize {
       const result = await this.ctx.bridge.call(method, { text: input })
       if (!result.ok) {
         if (source === 'followup' && this.state.followup === '') this.setFollowup(input)
-        this.toasts.error(describe(this.ctx, result.error))
+        this.toasts.error(this.describeRequestError(result.error))
         return
       }
       const session = result.value.session
@@ -140,11 +142,12 @@ export class Optimize {
   /** 只能重试失败或取消的轮次：插件去掉那一轮，用同样的输入追加新的一轮。 */
   async retry(roundId: string): Promise<void> {
     this.toasts.beginAction()
+    if (this.state.detached) return
     const retried = this.state.session?.rounds.find(round => round.id === roundId)
     const draft = this.ctx.editor.getText()
     const result = await this.ctx.bridge.call('optimize.retry', { roundId })
     if (!result.ok) {
-      this.toasts.error(describe(this.ctx, result.error))
+      this.toasts.error(this.describeRequestError(result.error))
       return
     }
     // 失败时回到输入框的文字已经由重试发出去了，清掉，免得用户再发一遍。
@@ -242,9 +245,14 @@ export class Optimize {
   async clear(): Promise<void> {
     this.toasts.beginAction()
     const session = this.state.session
+    // 已断开的会话 dsh 那边没有了，只清本地。
+    if (this.state.detached) {
+      this.drop(session)
+      return
+    }
     const result = await this.ctx.bridge.call('optimize.clear', {})
     if (!result.ok) {
-      this.toasts.error(describe(this.ctx, result.error))
+      this.toasts.error(this.describeRequestError(result.error))
       return
     }
     if (this.state.session?.id === session?.id) this.drop(session)
@@ -259,13 +267,67 @@ export class Optimize {
 
   /** 启动时从插件恢复会话（小程序重启后会话仍在插件内存里）。聊天栏先收起，用「聊天」按钮打开。 */
   async restore(): Promise<void> {
+    // 没有 dsh 时没有会话可恢复，不发请求。
+    if (this.ctx.store.getState().config?.dsh === null) return
     const result = await this.ctx.bridge.call('optimize.state', {})
     if (result.ok && result.value.session !== null && this.state.session === null) this.setSession(result.value.session, false)
   }
 
   // ───────────────────────────── 插件推送 ─────────────────────────────
 
+  /**
+   * 连着的 dsh 换了（包括变成没有）。会话在旧 dsh 的内存里：没有 dsh 就断开；换成新的 dsh 先问它还有没有这个会话，
+   * 有就接着用，没有就断开。第一次收到配置只记下编号，启动时的恢复由 restore 负责。
+   */
+  onDshChanged(dshId: number | null): void {
+    const previous = this.dshId
+    this.dshId = dshId
+    if (previous === undefined || previous === dshId) return
+    const session = this.state.session
+    if (session === null) return
+    if (dshId === null) {
+      this.detach()
+      return
+    }
+    runTask(this.verifySession(session.id, dshId))
+  }
+
+  private async verifySession(sessionId: string, dshId: number): Promise<void> {
+    const result = await this.ctx.bridge.call('optimize.state', {})
+    // 等待期间又换了 dsh 或会话，由那一次变化处理。
+    if (this.dshId !== dshId || this.state.session?.id !== sessionId) return
+    if (result.ok && result.value.session?.id === sessionId) {
+      this.update(optimize => ({ ...optimize, detached: false }))
+      this.setSession(result.value.session, false)
+      return
+    }
+    this.detach()
+  }
+
+  /** 进行中的一轮在本地记为失败，其余内容不动；追加输入框里的文字也不动。 */
+  private detach(): void {
+    this.update((optimize) => {
+      const session = optimize.session
+      if (session === null) return optimize
+      const rounds = session.rounds.map(round => (isRunning(round)
+        ? { ...round, status: 'failed' as const, error: { code: 'promptx/dsh/offline' } }
+        : round))
+      return { ...optimize, session: { ...session, rounds }, detached: true }
+    })
+  }
+
+  /** 要用 dsh 的请求在没有 dsh 时失败：换成对这个操作说得清楚的提示。 */
+  private describeRequestError(error: ErrorInfo): string {
+    return error.code === 'promptx/dsh/offline' ? text(this.ctx, 'toast.optimizeNeedsDsh') : describe(this.ctx, error)
+  }
+
   onEvent(event: OptimizeEvent): void {
+    // 断开的会话不接受旧 dsh 迟到的事件，否则会把它写回「进行中」。
+    if (this.state.detached) {
+      const id = this.state.session?.id
+      const old = event.type === 'session' ? event.session === null || event.session.id === id : event.sessionId === id
+      if (old) return
+    }
     switch (event.type) {
       case 'session':
         if (event.session === null) {
@@ -326,7 +388,7 @@ export class Optimize {
     this.autoOpenedSessionId = null
     this.chatStartedSessionId = null
     this.snapshots.clear()
-    this.update(optimize => ({ ...optimize, session: null, followup }))
+    this.update(optimize => ({ ...optimize, session: null, followup, detached: false }))
   }
 
   /** fromResult：来自请求结果的会话要和本地合并（可能比推送旧）；推送的快照直接采用。 */
@@ -334,7 +396,7 @@ export class Optimize {
     if (this.ended.has(next.id)) return
     const previous = this.state.session
     const session = fromResult ? mergeSession(previous, next) : next
-    this.update(optimize => ({ ...optimize, session }))
+    this.update(optimize => ({ ...optimize, session, detached: previous?.id === session.id ? optimize.detached : false }))
     if (previous !== null && previous.id !== session.id) {
       // 新会话替换了旧会话（O-01：旧会话丢弃）：旧会话迟到的推送不能再把它显示出来，旧的快照也用不上了。
       this.ended.add(previous.id)
