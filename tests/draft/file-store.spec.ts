@@ -188,6 +188,26 @@ describe('draft files (E-02, F-01, design-spec 4.5, V0.1.10 design-spec 4.4)', (
     expect((await stored(file)).text).toBe('typed later')
   })
 
+  it('keeps the queued saves when flushSync itself fails (POSIX)', async (ctx) => {
+    if (!canTestPermissions) ctx.skip()
+    const file = draftPath(await temp.make(), 'main')
+    const draft = draftAt(file)
+    await draft.load()
+    await draft.save({ text: 'saved', selection: null, binding: null })
+    await chmod(dirname(file), 0o555)
+    const queued = [1, 2].map(index => draft.save({ text: `queued ${index}`, selection: null, binding: null }))
+    try {
+      expect(() => {
+        draft.flushSync()
+      }).toThrow('EACCES')
+    } finally {
+      await chmod(dirname(file), 0o700)
+    }
+    // 第一份可能在恢复权限之前就写失败了，第二份一定要写成。
+    await Promise.allSettled(queued)
+    expect((await stored(file)).text).toBe('queued 2')
+  })
+
   it('validates the record before writing so a bad value can never lock the draft', async () => {
     const file = draftPath(await temp.make(), 'main')
     const draft = draftAt(file)
