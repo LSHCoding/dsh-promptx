@@ -10,7 +10,6 @@
 - Store drafts in `promptx/drafts/` and settings in `promptx/settings.json`. The first start imports older drafts and settings and leaves the old files in place. All dsh profiles now share one window, one draft, and one set of settings.
 - Restart the window once after dsh starts when a new plugin version is installed. The draft is saved first.
 - Make the plugin page's status request return within 5 seconds, so dsh desktop can finish installing updates.
-- Keep the last text you typed when PromptX exits while an earlier draft save is still being written.
 
 ## 0.1.9 — 2026-12-14
 

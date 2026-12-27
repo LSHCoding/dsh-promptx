@@ -30,7 +30,7 @@ On macOS, open PromptX without dsh from Spotlight as **PromptX for dsh**. The en
 
 Install PromptX from the Plugins page in DeepSeek Harness Desktop.
 
-1. Open **Plugins** and select **Add plugin**. The dropdown also has **Install third-party plugin**.
+1. Open **Plugins** and select **Add plugin**. The dropdown also has **Install a third-party plugin**.
 2. Enter `dsh-promptx@0.1.10` in the package input. `dsh-promptx` without a version also works, but shortly after a release it can resolve to an older version, which dsh 0.4 rejects as incompatible.
 3. Select **Install**, then **Enable now**. Restart dsh if prompted.
 4. Open the PromptX plugin page to see the companion runtime download progress. When the status shows the global shortcut is active, press ⌃P on macOS or Ctrl+Alt+P on Windows and Linux.
