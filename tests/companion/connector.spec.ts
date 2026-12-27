@@ -78,7 +78,8 @@ afterEach(async () => {
     if (pidAlive(pid)) process.kill(pid, 'SIGKILL')
   }
   await waitFor(() => startedPids().every(pid => !pidAlive(pid)), 'all companions gone')
-  await rm(root, { recursive: true, force: true })
+  // 模拟小程序的工作目录就是 root：Windows 上进程刚结束时目录还会被占用一会儿。
+  await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
 })
 
 function script(patch: Partial<MockScript>): void {
@@ -289,6 +290,20 @@ describe('starting and connecting', () => {
 })
 
 describe('losing the companion', () => {
+  it('reports the exit code when the exit event arrives after the process is gone (Windows)', async () => {
+    script({ mode: 'crash' })
+    const h = create({
+      spawn: (spec, onExit) => spawnCompanion(spec, (exit) => {
+        setTimeout(() => {
+          onExit(exit)
+        }, 100)
+      }),
+    })
+    h.connector.start()
+    await waitFor(() => h.connector.state() === 'failed', 'failed')
+    expect(h.connector.error()).toEqual({ code: 'promptx/companion/exited', detail: 'code 1' })
+  })
+
   it('relaunches after a crash with backoff and stops after three failures', async () => {
     script({ mode: 'crash' })
     const h = create()

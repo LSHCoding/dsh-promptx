@@ -491,7 +491,11 @@ export class CompanionConnector implements ConnectorApi {
   /** 没有说明就断开了：进程退出了，或者只是连接断了。 */
   async #lossReason(pid: number, signal: AbortSignal): Promise<PromptxError> {
     if (!(await this.#waitExit(pid, this.#timings.killWaitMs, 0, signal))) return new PromptxError('promptx/channel/closed')
-    const exit = this.#child?.pid === pid ? this.#child.exit() : null
+    const child = this.#child?.pid === pid ? this.#child : null
+    // Windows 上进程号先失效，退出事件稍后才到：等一等，否则丢了退出码，界面反复崩溃会被说成普通的退出。
+    const deadline = performance.now() + this.#timings.killWaitMs
+    while (child !== null && child.exit() === null && performance.now() < deadline) await delay(EXIT_POLL_MS, undefined, { signal })
+    const exit = child?.exit() ?? null
     return exit === null ? new PromptxError('promptx/companion/exited') : exitError(exit)
   }
 
