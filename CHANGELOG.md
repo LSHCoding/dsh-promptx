@@ -1,7 +1,8 @@
 # Changelog
 
-## 0.1.10 — Unreleased
+## 0.1.10 — 2026-12-27
 
+- Support DeepSeek Harness 0.4.0-rc.1 and later 0.4.x releases. 0.3.0-rc.1 and later 0.3.x releases still work.
 - Keep PromptX running after DeepSeek Harness quits. Without dsh you can open the window, edit and copy, use drafts, the prompt library, and settings. Rewriting, and generating titles and tags, still need dsh, and PromptX says so.
 - Quit PromptX from the menu bar or tray icon. Disabling or uninstalling the plugin no longer stops it.
 - On macOS, open PromptX for dsh from Spotlight. Turn on **Launch at login** in **Settings → About** to start it at login. It is off by default.
@@ -9,6 +10,7 @@
 - Store drafts in `promptx/drafts/` and settings in `promptx/settings.json`. The first start imports older drafts and settings and leaves the old files in place. All dsh profiles now share one window, one draft, and one set of settings.
 - Restart the window once after dsh starts when a new plugin version is installed. The draft is saved first.
 - Make the plugin page's status request return within 5 seconds, so dsh desktop can finish installing updates.
+- Keep the last text you typed when PromptX exits while an earlier draft save is still being written.
 
 ## 0.1.9 — 2026-12-14
 

@@ -4,7 +4,7 @@ English | [中文](README.zh.md)
 
 PromptX is a [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (dsh) plugin with a small companion window that keeps running after dsh quits. Press a global shortcut in any app and a prompt editor floats above it. Write a prompt, reuse one from your Markdown prompt library, or let the model configured in dsh rewrite it. Press ⌘↩ to copy the whole prompt; the window hides and focus returns to the app you were using, ready to paste.
 
-> [PromptX v0.1.9](https://github.com/LSHCoding/dsh-promptx/releases/tag/v0.1.9) supports DeepSeek Harness 0.3.x. macOS is supported. Windows and Linux are previews pending manual verification.
+> [PromptX v0.1.10](https://github.com/LSHCoding/dsh-promptx/releases/tag/v0.1.10) supports DeepSeek Harness 0.3.x and 0.4.x. macOS is supported. Windows and Linux are previews pending manual verification.
 
 ## What it does
 
@@ -22,7 +22,7 @@ On macOS, open PromptX without dsh from Spotlight as **PromptX for dsh**. The en
 
 ## Requirements
 
-- DeepSeek Harness 0.3.0-rc.1 or a later 0.3.x release (desktop app or `dsh web`). If you use 0.2.2-rc.1 or a later 0.2.x release, install [`dsh-promptx@0.1.8`](https://github.com/LSHCoding/dsh-promptx/releases/tag/v0.1.8).
+- DeepSeek Harness 0.3.0-rc.1 or a later 0.3.x release, or 0.4.0-rc.1 or a later 0.4.x release (desktop app or `dsh web`). If you use 0.2.2-rc.1 or a later 0.2.x release, install [`dsh-promptx@0.1.8`](https://github.com/LSHCoding/dsh-promptx/releases/tag/v0.1.8).
 - macOS 13 or later (Apple silicon or Intel). Windows 10/11 and Linux are previews.
 - Network access on first run: the companion window runs on Electron 44.10.2 (about 125–160 MB), which PromptX downloads once into the dsh data directory and verifies against SHA-256 checksums shipped with the plugin. The download uses a mirror in mainland China first and falls back to GitHub; you can choose the source in PromptX settings or on the plugin page in dsh.
 
@@ -31,7 +31,7 @@ On macOS, open PromptX without dsh from Spotlight as **PromptX for dsh**. The en
 Install PromptX from the Plugins page in DeepSeek Harness Desktop.
 
 1. Open **Plugins** and select **Add plugin**. The dropdown also has **Install third-party plugin**.
-2. Enter `dsh-promptx` in the package input. To install this version explicitly, enter `dsh-promptx@0.1.9`.
+2. Enter `dsh-promptx@0.1.10` in the package input. `dsh-promptx` without a version also works, but shortly after a release it can resolve to an older version, which dsh 0.4 rejects as incompatible.
 3. Select **Install**, then **Enable now**. Restart dsh if prompted.
 4. Open the PromptX plugin page to see the companion runtime download progress. When the status shows the global shortcut is active, press ⌃P on macOS or Ctrl+Alt+P on Windows and Linux.
 
@@ -40,17 +40,17 @@ dsh installs the built plugin. PromptX downloads and verifies the companion runt
 For a CLI installation of dsh, use the profile you normally run.
 
 ```bash
-dsh plugin --profile <your-profile> add dsh-promptx@0.1.9
+dsh plugin --profile <your-profile> add dsh-promptx@0.1.10
 ```
 
 Restart that dsh instance after installation. Desktop users can manage their installation through its Plugins page.
 
 ### Install a release tarball
 
-Download `dsh-promptx-0.1.9.tgz` and `SHA256SUMS` from the [v0.1.9 release](https://github.com/LSHCoding/dsh-promptx/releases/tag/v0.1.9). On macOS, run `shasum -a 256 -c SHA256SUMS` in the download folder. Once the checksum matches, enter the tarball's absolute path in dsh's **Add plugin** dialog, install it, and enable PromptX. CLI users can install the same file with the following command.
+Download `dsh-promptx-0.1.10.tgz` and `SHA256SUMS` from the [v0.1.10 release](https://github.com/LSHCoding/dsh-promptx/releases/tag/v0.1.10). On macOS, run `shasum -a 256 -c SHA256SUMS` in the download folder. Once the checksum matches, enter the tarball's absolute path in dsh's **Add plugin** dialog, install it, and enable PromptX. CLI users can install the same file with the following command.
 
 ```bash
-dsh plugin --profile <your-profile> add /absolute/path/to/dsh-promptx-0.1.9.tgz
+dsh plugin --profile <your-profile> add /absolute/path/to/dsh-promptx-0.1.10.tgz
 ```
 
 Use the plugin page's update action when offered. If your dsh version requires reinstalling third-party plugins to update them, remove PromptX and install the desired version. Your library, drafts, and settings are kept. The running window restarts once after dsh starts with the new version.
@@ -106,7 +106,7 @@ PromptX stores your library and drafts locally. When you save a new prompt or re
 
 Disabling or removing the plugin does not stop PromptX. If you turned on **Launch at login**, turn it off in **Settings > About** first. After removing the plugin, choose **Quit PromptX** in the menu bar or tray icon menu. On macOS, then delete `~/Applications/PromptX for dsh.app`.
 
-In dsh, open **Plugins**, select PromptX, and choose **Uninstall**. For a CLI installation, use the same profile as during installation.
+In dsh, open **Plugins**, select PromptX, and choose **Uninstall**. In dsh 0.4 it is in the **More** menu. For a CLI installation, use the same profile as during installation.
 
 ```bash
 dsh plugin --profile <your-profile> remove dsh-promptx
@@ -116,7 +116,7 @@ Removing the plugin keeps your library, draft, and settings. To reclaim disk spa
 
 ## Development
 
-Use Node.js ^24.22.3 or >=26.13.1 (the same range as DeepSeek Harness 0.3) and the pnpm version declared in `package.json`.
+Use Node.js ^24.22.3 or >=26.13.1 (the same range as DeepSeek Harness 0.3 and 0.4) and the pnpm version declared in `package.json`.
 
 ```bash
 pnpm install --frozen-lockfile
@@ -128,10 +128,10 @@ pnpm smoke       # builds, downloads Electron, starts the companion and checks t
 
 To try a local checkout, run `pnpm build`, then enter the checkout's absolute path in dsh's **Add plugin** dialog. For development, use a dedicated dsh profile such as `promptx-dev`. Restart that dsh instance after rebuilding Host or companion code. dsh replaces a running PromptX with the new build.
 
-`pnpm pack` runs the build and produces `dsh-promptx-0.1.9.tgz` from this checkout. Check the built package in an isolated temporary dsh profile with the following command. The script uses dsh 0.3.0-rc.1 and removes its temporary profile on exit. Add `--keep` to retain it for diagnosis.
+`pnpm pack` runs the build and produces `dsh-promptx-0.1.10.tgz` from this checkout. Check the built package in an isolated temporary dsh profile with the following command. The script uses dsh 0.4.0-rc.1 and removes its temporary profile on exit. Add `--dsh 0.3.0-rc.1` to check another dsh version, or `--keep` to retain the profile for diagnosis.
 
 ```bash
-node scripts/e2e-local.mjs --package /absolute/path/to/dsh-promptx-0.1.9.tgz
+node scripts/e2e-local.mjs --package /absolute/path/to/dsh-promptx-0.1.10.tgz
 ```
 
 ## License
