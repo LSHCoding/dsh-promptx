@@ -96,7 +96,8 @@ describe('removeOldCopies', () => {
     expect((await readdir(appRoot)).filter(name => name.startsWith('0.')).sort()).toEqual(['0.2.0-bbbbbbbbbbbb'])
   })
 
-  it('keeps a copy another dsh has just installed or is using again, and the one the launcher starts (P10)', async () => {
+  // 启动入口只有 macOS 有，里面是 POSIX 路径。
+  it.skipIf(process.platform === 'win32')('keeps a copy another dsh has just installed or is using again, and the one the launcher starts (P10)', async () => {
     const [a, b, c] = [await source('0.1.10', 'aaaaaaaaaaaa'), await source('0.1.10', 'bbbbbbbbbbbb'), await source('0.1.10', 'cccccccccccc')]
     const running = (await installApp(a, appRoot)).dir
     const launched = (await installApp(b, appRoot)).dir

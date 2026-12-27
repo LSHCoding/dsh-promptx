@@ -74,7 +74,7 @@ beforeAll(async () => {
 }, 20 * 60_000)
 
 afterAll(() => {
-  for (const dir of dataDirs) rmSync(dir, { recursive: true, force: true })
+  for (const dir of dataDirs) rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
 })
 
 describe('companion smoke', () => {

@@ -17,7 +17,8 @@ function options(withLauncher = true): { root: string; home: string } {
   return { root, home: home() }
 }
 
-describe('autostart', () => {
+// 只有 macOS 有开机自启；Windows 的目录名里也不能有 < 和 >。
+describe.skipIf(process.platform === 'win32')('autostart', () => {
   it('is on exactly while the LaunchAgent exists', () => {
     const o = options()
     const file = join(home(), 'Library', 'LaunchAgents', `dsh-promptx.${rootHash(o.root)}.plist`)
