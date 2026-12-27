@@ -32,7 +32,7 @@ PromptX includes or adapts material from the projects below. Each is used under 
 
 | Packages | Copyright notice |
 | --- | --- |
-| @deepseek-ai/dsh-atomic-write 0.3.0-rc.1, @deepseek-ai/dsh-error 0.3.0-rc.1 | Copyright (c) 2026 DeepSeek |
+| @deepseek-ai/dsh-atomic-write 0.4.0-rc.1, @deepseek-ai/dsh-error 0.4.0-rc.1 | Copyright (c) 2026 DeepSeek |
 
 ## Bundled in the companion window
 

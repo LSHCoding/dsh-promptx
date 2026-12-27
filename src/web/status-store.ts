@@ -34,6 +34,7 @@ export interface StatusStoreOptions {
  * 0.3.0-rc.3 的 lib/index.js 里 `await Promise.all(pendingRequests)`），这个控制请求在桌面版主进程那边只等 10 秒
  * （DesktopHost.updateTasks，超时报 "desktop update: task inspection timed out"，更新不安装）。每个打开的 dsh 页面
  * 都挂着一个这样的长轮询，挂得比 10 秒久，更新就一定超时。插件看不到这把锁，只能把挂起时间压短。
+ * dsh 0.4 起这里最多等 2 秒（REQUEST_DRAIN_MS），不再受长轮询影响；还支持 0.3.x 时不能把 5 秒调大。
  */
 export const DEFAULT_POLL_TIMEOUT_MS = 5_000
 

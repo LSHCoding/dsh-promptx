@@ -35,7 +35,7 @@ const CONFIG_SLOT = 'plugins.bundle.config'
 
 /**
  * dsh 的 slot 服务（`@deepseek-ai/dsh-client-ui-renderer/client` 的 SlotRegistry）里本插件用到的两个方法。
- * 那个包不是本仓库的开发依赖（不随意加依赖），签名按本机安装的 dsh 0.3.0-rc.1 的 `lib/types/client/registry.d.ts` 写：
+ * 那个包不是本仓库的开发依赖（不随意加依赖），签名按 dsh 0.3.0-rc.1 的 `lib/types/client/registry.d.ts` 写，0.4.0-rc.1 相同：
  * register 直接沿用 ui-slots 的官方类型；inject 在 slot 每次被声明时运行回调，回调返回的清理函数在 slot 收起或插件卸载时执行。
  * 两个都必须以 `ctx.slots.xxx()` 的方式调用：SlotRegistry 靠调用时的 this 把注册记到调用方插件的生命周期上。
  */

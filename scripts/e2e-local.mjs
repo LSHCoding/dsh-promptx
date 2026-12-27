@@ -5,6 +5,7 @@
 // 不碰日常的 ~/.dsh：所有数据都在临时目录里，结束后删除（--keep 保留）。
 //
 // 用法：pnpm build && node scripts/e2e-local.mjs [--keep]
+// 换一个 dsh 版本：加 --dsh <版本>。engines.dsh 覆盖几条版本线，发布前每条都要跑一遍。
 // 检查发布包：node scripts/e2e-local.mjs --package /绝对路径/dsh-promptx-<版本>.tgz [--keep]
 // 运行时缓存：<仓库>/.smoke-runtime/（和冒烟测试共用），有就复制进临时目录，没有就让插件自己下载。
 //
@@ -20,15 +21,16 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 
-const DSH = '@deepseek-ai/dsh@0.3.0-rc.1'
 const PROFILE = 'promptx-dev'
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const { values } = parseArgs({
   options: {
     keep: { type: 'boolean', default: false },
     package: { type: 'string' },
+    dsh: { type: 'string', default: '0.4.0-rc.1' },
   },
 })
+const DSH = `@deepseek-ai/dsh@${values.dsh}`
 const keep = values.keep
 const pluginSource = values.package === undefined ? root : resolve(values.package)
 const results = []
@@ -252,7 +254,7 @@ async function waitRunning(api) {
 }
 
 try {
-  console.log(`DSH_HOME=${home}`)
+  console.log(`DSH_HOME=${home}  dsh=${values.dsh}`)
   npx(['--profile', PROFILE, '--from-default-profile', 'web', '--dump-config'], env)
   npx(['plugin', '--profile', PROFILE, 'add', pluginSource], env)
   console.log(`installed plugin from ${pluginSource}`)

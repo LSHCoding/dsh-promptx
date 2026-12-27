@@ -198,7 +198,7 @@ export function startPromptxHost(ctx: Context, config: ConfigRefs): void {
       const webServer = optional(ctx, 'webServer')
       if (webApp === undefined || webServer === undefined) return null
       // dsh 0.2.2-rc.2 起 Connection 去掉了带口令地址的方法，带口令的地址由 dsh-host-authentication-token 在
-      // webServer 的 'webserver/entry-url' 事件里推入条目（dsh-host-webserver 0.3.0-rc.1 声明）。
+      // webServer 的 'webserver/entry-url' 事件里推入条目（dsh-host-webserver 声明，0.3.0-rc.1 和 0.4.0-rc.1 相同）。
       // 这个事件没有随 PromptX 依赖的类型包导出，ctx.emit 的类型表里没有，所以和 'loader/volatile-update' 一样强转调用。
       // 第一个参数 webServer 是 cordis emit 的 thisArg，等同官方 web-app 的 ctx.emit(ctx.webServer, 'webserver/entry-url', ...)。
       // ctx.emit 是绑定到事件服务的函数，不能用 emit.call(webServer, ...) 传 thisArg：那样 webServer 会被丢掉。
