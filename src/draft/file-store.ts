@@ -27,6 +27,9 @@ export function createFileDraft(options: FileDraftOptions): DraftApi {
   let tail: Promise<unknown> = Promise.resolve()
   /** 已经答应保存、还没写完的最新内容；都写完时为 null。 */
   let unwritten: string | null = null
+  /** 保存的编号。编号不大于 flushedSeq 的内容已经被 flushSync 写下的更新内容取代。 */
+  let lastSeq = 0
+  let flushedSeq = 0
 
   function enqueue<T>(task: () => Promise<T>): Promise<T> {
     const result = tail.then(task)
@@ -61,8 +64,9 @@ export function createFileDraft(options: FileDraftOptions): DraftApi {
         throw new PromptxError('promptx/draft/write-failed', 'invalid-record')
       }
       unwritten = content
+      const seq = ++lastSeq
       try {
-        await enqueue(() => writePrivateFile(options.file, content))
+        await enqueue(() => writePrivateFile(options.file, content, () => seq > flushedSeq))
       } catch (error) {
         // 只带错误码：系统的错误信息里有数据目录的路径
         throw new PromptxError('promptx/draft/write-failed', errnoCode(error) ?? 'unknown')
@@ -73,8 +77,11 @@ export function createFileDraft(options: FileDraftOptions): DraftApi {
     },
 
     flushSync: () => {
-      // 不清掉 unwritten：队列里更早的一份可能随后才改名、盖住这一份，退出前最后一刻还要再调用一次。
-      if (unwritten !== null) writePrivateFileSync(options.file, unwritten)
+      if (unwritten === null) return
+      writePrivateFileSync(options.file, unwritten)
+      // 队列里更早的保存可能正写到一半，改名会盖住这一份：崩溃退出时没有机会再写一次，所以让它们都不再改名。
+      flushedSeq = lastSeq
+      unwritten = null
     },
   }
 }

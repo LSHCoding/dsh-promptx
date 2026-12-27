@@ -3,7 +3,7 @@
 
 import { randomBytes } from 'node:crypto'
 import { closeSync, fsyncSync, mkdirSync, openSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { constants, copyFile, link, mkdir, open, rename, rm } from 'node:fs/promises'
+import { constants, copyFile, link, mkdir, open, rm } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { fsyncDir } from '../library/fs-safe.ts'
 import { errnoCode } from './process-utils.ts'
@@ -11,9 +11,14 @@ import { errnoCode } from './process-utils.ts'
 const DIR_MODE = 0o700
 const FILE_MODE = 0o600
 
-/** 整份替换 file。 */
-export function writePrivateFile(file: string, content: string): Promise<void> {
-  return throughTemp(file, content, temp => rename(temp, file))
+/**
+ * 整份替换 file。isCurrent 在改名前一刻调用，返回 false 时放弃这一份，file 不动。
+ * 检查和改名在同一个同步步骤里：异步改名交给线程池后收不回来，会盖住随后用 writePrivateFileSync 写的新内容。
+ */
+export function writePrivateFile(file: string, content: string, isCurrent: () => boolean = () => true): Promise<void> {
+  return throughTemp(file, content, (temp) => {
+    if (isCurrent()) renameSync(temp, file)
+  })
 }
 
 /** 只在 file 不存在时创建；已经存在时以 EEXIST 失败，原文件不动。 */
@@ -48,7 +53,7 @@ export function writePrivateFileSync(file: string, content: string): void {
   }
 }
 
-async function throughTemp(file: string, content: string, commit: (temp: string) => Promise<void>): Promise<void> {
+async function throughTemp(file: string, content: string, commit: (temp: string) => void | Promise<void>): Promise<void> {
   const dir = dirname(file)
   await mkdir(dir, { recursive: true, mode: DIR_MODE })
   const temp = tempFor(file)

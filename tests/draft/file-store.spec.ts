@@ -1,6 +1,6 @@
 import { chmod, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { readFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { createFileDraft } from '../../src/draft/file-store.ts'
 import { draftPath } from '../../src/paths.ts'
@@ -169,12 +169,23 @@ describe('draft files (E-02, F-01, design-spec 4.5, V0.1.10 design-spec 4.4)', (
     const second = draft.save({ text: 'newest', selection: null, binding: null })
     draft.flushSync()
     expect((JSON.parse(readFileSync(file, 'utf8')) as DraftRecord).text).toBe('newest')
-    // 排在前面的一份可能随后才改名、盖住它：退出前再调用一次时仍要写回最新的。
+    // 排在前面的一份随后才写完，不能盖住它；也不留下临时文件。
     await first
-    draft.flushSync()
     expect((JSON.parse(readFileSync(file, 'utf8')) as DraftRecord).text).toBe('newest')
     await second
     expect((await stored(file)).text).toBe('newest')
+    expect(await readdir(dirname(file))).toEqual([basename(file)])
+  })
+
+  it('still writes a save requested after flushSync', async () => {
+    const file = draftPath(await temp.make(), 'main')
+    const draft = draftAt(file)
+    await draft.load()
+    const older = draft.save({ text: 'older', selection: null, binding: null })
+    draft.flushSync()
+    const later = draft.save({ text: 'typed later', selection: null, binding: null })
+    await Promise.all([older, later])
+    expect((await stored(file)).text).toBe('typed later')
   })
 
   it('validates the record before writing so a bad value can never lock the draft', async () => {
